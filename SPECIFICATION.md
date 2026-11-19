@@ -2,7 +2,7 @@
 
 **Specification Version**: `1.0.0-rc1`  
 **Protocol Alignment**: Model Context Protocol (MCP) `2024-11-05` / JSON-RPC `2.0`  
-**Governing Gate**: Tri-Model Technical Steering Committee (Claude Opus 5.5, Codex Astra, Gemini 4 Argon)  
+**Governing Gate**: Tri-Model Technical Steering Committee (Claude Opus 5.5, Codex Astra, Gemini 4 Neon)  
 
 ---
 
