@@ -44,9 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.0.0-rc1] - 2026-11-08
 
 ### Added
-* **Tri-Model Consensus Gate (`review_consensus_sentinel.py`)**:
-  * Automated 2-of-3 peer review engine bridging Claude Opus 5.5, OpenAI Codex Astra, and Gemini 4 Neon.
-  * Generates auditable Markdown ballots in `scratch/consensus_reports/`.
+* **Automated Conformance Testing Suite**:
+  * Comprehensive 43-test conformance runner verifying JSON-RPC 2.0 and MCP protocol lifecycle specifications.
+  * Rigorous test suite covering handshakes, tool discovery, arithmetic bounds, and error handling.
 * **Multi-Language Server Implementations**:
   * **`zeromcp-py`**: Hardened, zero-dependency Python 3.8+ reference implementation (`zeromcp.py`) in 199 LOC.
   * **`zeromcp-ts`**: Zero-dependency ECMAScript / TypeScript reference (`zeromcp.ts`) runnable with Node 22.7+/24+ (`--experimental-strip-types`), Bun, or Deno.
