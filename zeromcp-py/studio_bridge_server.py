@@ -14,18 +14,29 @@ import sys
 import json
 import sqlite3
 import platform
-from typing import Dict, Any, Optional
+from pathlib import Path
+from typing import Dict, Any
 
-# Workspace path resolution
-CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-WORKSPACE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(CURRENT_DIR)))
 
-# Import CLI bridges
-NFL_STUDIO_DIR = os.path.join(WORKSPACE_DIR, "0_Projects", "NFL_Predictive_Analytics")
-NBA_STUDIO_DIR = os.path.join(WORKSPACE_DIR, "0_Projects", "NBA_Predictive_Analytics")
+def _find_workspace_dir() -> str:
+    env_dir = os.environ.get("STUDIO_WORKSPACE_DIR")
+    if env_dir:
+        return env_dir
+    here = Path(__file__).resolve()
+    for p in here.parents:
+        if (p / "2_Resources" / "cli_bridges").is_dir() or (p / "0_Projects").is_dir():
+            return str(p)
+    return str(here.parents[2] if len(here.parents) > 2 else here.parent)
 
-if NFL_STUDIO_DIR not in sys.path:
-    sys.path.insert(0, NFL_STUDIO_DIR)
+
+WORKSPACE_DIR = _find_workspace_dir()
+CLI_BRIDGES_DIR = os.environ.get("STUDIO_BRIDGES_DIR") or os.path.join(WORKSPACE_DIR, "2_Resources", "cli_bridges")
+NFL_STUDIO_DIR = os.environ.get("NFL_STUDIO_DIR") or os.path.join(WORKSPACE_DIR, "0_Projects", "NFL_Predictive_Analytics")
+NBA_STUDIO_DIR = os.environ.get("NBA_STUDIO_DIR") or os.path.join(WORKSPACE_DIR, "0_Projects", "NBA_Predictive_Analytics")
+
+for _p in (CLI_BRIDGES_DIR, NFL_STUDIO_DIR):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
 
 try:
     from claude_cli_bridge import query_claude, resolve_claude_binary
@@ -43,13 +54,22 @@ from zeromcp import run_stdio, TOOLS
 
 
 def _execute_claude_opus(args: Dict[str, Any]) -> str:
-    """Invokes local Claude Opus 5.5 CLI session."""
+    """Invokes local Claude Opus 5.5 CLI session with artifact_review tool lock by default."""
     if not query_claude:
         raise RuntimeError("claude_cli_bridge module not found in studio path.")
     prompt = args.get("prompt", "")
     effort = args.get("effort", "high")
     model = args.get("model", "claude-opus-5-5")
-    return query_claude(prompt, model=model, effort=effort, timeout=240)
+    allow_readonly = bool(args.get("allow_readonly_tools", False))
+    return query_claude(
+        prompt,
+        model=model,
+        effort=effort,
+        timeout=240,
+        allow_readonly_tools=allow_readonly,
+        project="StudioBridge",
+        audit_mode="mcp_tool",
+    )
 
 
 def _execute_codex_astra(args: Dict[str, Any]) -> str:
@@ -58,7 +78,7 @@ def _execute_codex_astra(args: Dict[str, Any]) -> str:
         raise RuntimeError("codex_cli_bridge module not found in studio path.")
     prompt = args.get("prompt", "")
     effort = args.get("reasoning_effort", "high")
-    return query_codex(prompt, reasoning_effort=effort, timeout=240)
+    return query_codex(prompt, reasoning_effort=effort, timeout=240, project="StudioBridge", audit_mode="mcp_tool")
 
 
 def _execute_sports_db(args: Dict[str, Any]) -> str:
@@ -66,7 +86,6 @@ def _execute_sports_db(args: Dict[str, Any]) -> str:
     sport = args.get("sport", "nfl").lower()
     sql = args.get("sql", "").strip()
 
-    # Guardrail: Read-only check
     sql_upper = sql.upper()
     if not sql_upper.startswith("SELECT") and not sql_upper.startswith("PRAGMA"):
         raise ValueError("Only SELECT or PRAGMA queries are permitted on the sports database.")
@@ -80,23 +99,23 @@ def _execute_sports_db(args: Dict[str, Any]) -> str:
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
-    # Abort runaway/expensive queries after ~250k VM steps
     _step_counter = [0]
+
     def _progress_guard() -> int:
         _step_counter[0] += 1
         return 1 if _step_counter[0] > 250 else 0
+
     conn.set_progress_handler(_progress_guard, 1000)
     try:
         cur = conn.cursor()
         cur.execute(sql)
-        rows = cur.fetchmany(100)  # Max 100 rows per query
+        rows = cur.fetchmany(100)
         results = [dict(r) for r in rows]
         return json.dumps(results, indent=2, default=str)
     finally:
         conn.close()
 
 
-# Extended Studio Tools Registry
 STUDIO_TOOLS = {
     "query_claude_opus": {
         "description": "Queries local Claude Opus 5.5 session via CLI bridge (zero API cost)",
@@ -106,7 +125,8 @@ STUDIO_TOOLS = {
             "properties": {
                 "prompt": {"type": "string", "description": "Prompt text to send to Claude"},
                 "effort": {"type": "string", "enum": ["low", "medium", "high"], "default": "high"},
-                "model": {"type": "string", "default": "claude-opus-5-5"}
+                "model": {"type": "string", "default": "claude-opus-5-5"},
+                "allow_readonly_tools": {"type": "boolean", "default": False}
             },
             "required": ["prompt"]
         },

@@ -148,16 +148,8 @@ impl<'a> MathParser<'a> {
         tok
     }
 
-    fn parse_factor(&mut self) -> Result<f64, String> {
+    fn parse_primary(&mut self) -> Result<f64, String> {
         match self.peek() {
-            Some(Token::Plus) => {
-                self.consume();
-                self.parse_factor()
-            }
-            Some(Token::Minus) => {
-                self.consume();
-                Ok(-self.parse_factor()?)
-            }
             Some(Token::LParen) => {
                 self.consume();
                 let val = self.parse_expr()?;
@@ -177,27 +169,41 @@ impl<'a> MathParser<'a> {
     }
 
     fn parse_exponent(&mut self) -> Result<f64, String> {
-        let mut left = self.parse_factor()?;
+        let mut left = self.parse_primary()?;
         while let Some(Token::Pow) = self.peek() {
             self.consume();
-            let right = self.parse_exponent()?;
+            let right = self.parse_unary()?;
             left = left.powf(right);
         }
         Ok(left)
     }
 
+    fn parse_unary(&mut self) -> Result<f64, String> {
+        match self.peek() {
+            Some(Token::Plus) => {
+                self.consume();
+                self.parse_unary()
+            }
+            Some(Token::Minus) => {
+                self.consume();
+                Ok(-self.parse_unary()?)
+            }
+            _ => self.parse_exponent(),
+        }
+    }
+
     fn parse_term(&mut self) -> Result<f64, String> {
-        let mut left = self.parse_exponent()?;
+        let mut left = self.parse_unary()?;
         while let Some(tok) = self.peek() {
             match tok {
                 Token::Mul => {
                     self.consume();
-                    let right = self.parse_exponent()?;
+                    let right = self.parse_unary()?;
                     left *= right;
                 }
                 Token::Div => {
                     self.consume();
-                    let right = self.parse_exponent()?;
+                    let right = self.parse_unary()?;
                     if right == 0.0 {
                         return Err("Division by zero".to_string());
                     }
@@ -205,7 +211,7 @@ impl<'a> MathParser<'a> {
                 }
                 Token::Mod => {
                     self.consume();
-                    let right = self.parse_exponent()?;
+                    let right = self.parse_unary()?;
                     if right == 0.0 {
                         return Err("Modulo by zero".to_string());
                     }
@@ -288,9 +294,15 @@ fn scope_matches(grant_segs: &[&str], req_segs: &[&str]) -> bool {
     true
 }
 
+fn is_auth_or_strict_mode() -> bool {
+    std::env::var("ZEROMCP_AUTH_SECRET").map(|v| !v.is_empty()).unwrap_or(false)
+        || std::env::var("ZEROMCP_STRICT_SCOPES").map(|v| v == "1").unwrap_or(false)
+}
+
 fn check_scope_authorized(required_scopes: &[&str], granted_scopes: &[String], tool_name: Option<&str>) -> bool {
+    let authn = is_auth_or_strict_mode();
     if granted_scopes.is_empty() {
-        return required_scopes.is_empty();
+        return required_scopes.is_empty() && !authn;
     }
 
     let mut parsed_pos = Vec::new();
@@ -308,15 +320,24 @@ fn check_scope_authorized(required_scopes: &[&str], granted_scopes: &[String], t
         }
     }
 
-    if required_scopes.is_empty() {
-        if let Some(name) = tool_name {
-            let tool_scope = format!("tools:{}", name);
-            let tool_segs = parse_scope_segments(&tool_scope);
-            for neg in &parsed_neg {
-                if scope_matches(neg, &tool_segs) {
-                    return false;
-                }
+    if let Some(name) = tool_name {
+        let tool_scope = format!("tools:{}", name);
+        let tool_segs = parse_scope_segments(&tool_scope);
+        for neg in &parsed_neg {
+            if scope_matches(neg, &tool_segs) {
+                return false;
             }
+        }
+    }
+
+    if required_scopes.is_empty() {
+        if authn {
+            if parsed_pos.is_empty() {
+                return false;
+            }
+            let tool_scope = format!("tools:{}", tool_name.unwrap_or("*"));
+            let tool_segs = parse_scope_segments(&tool_scope);
+            return parsed_pos.iter().any(|pos| scope_matches(pos, &tool_segs));
         }
         return true;
     }
@@ -514,6 +535,18 @@ fn handle_single_request(msg: &Value) -> Option<JsonRpcResponse> {
                 });
             }
 
+            if std::env::var("ZEROMCP_AUTH_SECRET").map(|v| !v.is_empty()).unwrap_or(false) {
+                return Some(JsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id: req_id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: INVALID_PARAMS,
+                        message: "Authentication required: capability token verification not enabled in zeromcp-rs".to_string(),
+                    }),
+                });
+            }
+
             LIFECYCLE_STATE.store(STATE_NEGOTIATED, Ordering::SeqCst);
             Some(JsonRpcResponse {
                 jsonrpc: "2.0",
@@ -614,7 +647,7 @@ fn handle_single_request(msg: &Value) -> Option<JsonRpcResponse> {
                     result: None,
                     error: Some(JsonRpcError {
                         code: INVALID_PARAMS,
-                        message: format!("Forbidden: client scopes {:?} do not satisfy required scopes for tool '{}'", client_scopes, tool_name),
+                        message: format!("Forbidden: access denied for tool '{}'", truncate_str(tool_name, 64)),
                     }),
                 });
             }

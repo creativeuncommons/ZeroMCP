@@ -2,19 +2,25 @@
 """
 ZeroMCP Benchmarking Suite
 ==========================
-Reproducible performance, latency, memory (RSS), and throughput benchmarks
-comparing ZeroMCP against official MCP reference SDK architecture.
+Reproducible performance, latency, per-target peak memory (RSS), and throughput
+benchmarks for runnable ZeroMCP server implementations.
 
 Zero external dependencies (pure Python standard library).
 """
 
-import sys
-import os
-import time
 import json
+import os
+import platform
+import shutil
 import subprocess
-import resource
-from typing import Dict, Any, List, Optional
+import sys
+import time
+from typing import Any, Dict, List, Optional
+
+try:
+    import resource
+except ImportError:  # Windows native Python
+    resource = None  # type: ignore[assignment]
 
 BENCHMARK_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(BENCHMARK_DIR)
@@ -22,16 +28,16 @@ PROJECT_ROOT = os.path.dirname(BENCHMARK_DIR)
 PY_TARGET = os.path.join(PROJECT_ROOT, "zeromcp-py", "zeromcp.py")
 TS_TARGET = os.path.join(PROJECT_ROOT, "zeromcp-ts", "zeromcp.ts")
 RS_TARGET = os.path.join(PROJECT_ROOT, "zeromcp-rs", "target", "release", "zeromcp")
-WASM_TARGET = os.path.join(PROJECT_ROOT, "dist", "zeromcp.wasm")
-WASI_RUNNER = os.path.join(PROJECT_ROOT, "scripts", "node_wasi_runner.mjs")
 
-def get_peak_rss_mb() -> float:
-    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+
+def _extract_child_rss_mb(rusage: Any) -> Optional[float]:
+    if rusage is None:
+        return None
     factor = 1024 * 1024 if sys.platform == "darwin" else 1024
-    return usage.ru_maxrss / factor
+    return float(rusage.ru_maxrss) / float(factor)
+
 
 def run_benchmark(cmd: List[str], label: str, iterations: int = 1000) -> Optional[Dict[str, Any]]:
-    # Measure Cold-Start Handshake
     t_start_process = time.perf_counter()
     try:
         proc = subprocess.Popen(
@@ -39,165 +45,200 @@ def run_benchmark(cmd: List[str], label: str, iterations: int = 1000) -> Optiona
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True
+            text=True,
         )
-    except Exception as e:
+    except Exception as exc:
+        sys.stderr.write(f"[ZeroMCP-Bench] Failed to launch {label}: {exc}\n")
         return None
 
-    # Handshake: initialize
-    init_req = json.dumps({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "bench-runner", "version": "1.0.0"}
-        }
-    }) + "\n"
-    proc.stdin.write(init_req)
-    proc.stdin.flush()
-    init_line = proc.stdout.readline()
-    t_handshake_ms = (time.perf_counter() - t_start_process) * 1000
-
-    if not init_line:
-        proc.kill()
-        return None
-
-    # Notification: initialized
-    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-    proc.stdin.flush()
-
-    # Tool Execution Throughput
-    call_latencies_us = []
-    t_start_calls = time.perf_counter()
-    for i in range(iterations):
-        call_req = json.dumps({
+    try:
+        init_req = json.dumps({
             "jsonrpc": "2.0",
-            "id": i + 2,
-            "method": "tools/call",
+            "id": 1,
+            "method": "initialize",
             "params": {
-                "name": "eval_math",
-                "arguments": {"expression": "100 + (25 * 4) / 2"}
-            }
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "bench-runner", "version": "1.0.0"},
+            },
         }) + "\n"
-        c_t0 = time.perf_counter()
-        proc.stdin.write(call_req)
+        proc.stdin.write(init_req)
         proc.stdin.flush()
-        line = proc.stdout.readline()
-        c_t1 = time.perf_counter()
-        call_latencies_us.append((c_t1 - c_t0) * 1_000_000)
+        init_line = proc.stdout.readline()
+        t_handshake_ms = (time.perf_counter() - t_start_process) * 1000.0
 
-    t_end_calls = time.perf_counter()
-    total_calls_sec = t_end_calls - t_start_calls
-    calls_per_sec = iterations / total_calls_sec if total_calls_sec > 0 else 0
+        if not init_line:
+            raise RuntimeError("Empty EOF on initialize handshake")
+        init_obj = json.loads(init_line)
+        if init_obj.get("id") != 1 or "error" in init_obj or "result" not in init_obj:
+            raise RuntimeError(f"Invalid initialize response: {init_obj}")
 
-    proc.stdin.close()
-    proc.wait()
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        proc.stdin.flush()
 
-    call_latencies_us.sort()
-    p50 = call_latencies_us[int(len(call_latencies_us) * 0.50)]
-    p95 = call_latencies_us[int(len(call_latencies_us) * 0.95)]
-    p99 = call_latencies_us[int(len(call_latencies_us) * 0.99)]
-    mean_lat = sum(call_latencies_us) / len(call_latencies_us)
+        call_latencies_us: List[float] = []
+        t_start_calls = time.perf_counter()
+        for i in range(iterations):
+            expected_id = i + 2
+            call_req = json.dumps({
+                "jsonrpc": "2.0",
+                "id": expected_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "eval_math",
+                    "arguments": {"expression": "100 + (25 * 4) / 2"},
+                },
+            }) + "\n"
+            c_t0 = time.perf_counter()
+            proc.stdin.write(call_req)
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            c_t1 = time.perf_counter()
 
-    return {
-        "label": label,
-        "handshake_ms": t_handshake_ms,
-        "mean_latency_us": mean_lat,
-        "p50_us": p50,
-        "p95_us": p95,
-        "p99_us": p99,
-        "throughput_ops_sec": calls_per_sec,
-        "iterations": iterations,
-    }
+            if not line:
+                raise RuntimeError(f"Unexpected EOF at iteration {i}")
+            resp = json.loads(line)
+            if resp.get("id") != expected_id or "error" in resp:
+                raise RuntimeError(f"RPC failure at iteration {i}: {resp}")
+            res = resp.get("result") or {}
+            if res.get("isError") is not False:
+                raise RuntimeError(f"Tool execution error at iteration {i}: {resp}")
+            content = res.get("content") or []
+            actual_val = content[0].get("text") if content and isinstance(content[0], dict) else None
+            if str(actual_val) != "150":
+                raise RuntimeError(f"Incorrect eval_math answer at iteration {i}: expected '150', got {actual_val!r}")
 
-def main():
-    iterations = 1000
-    if len(sys.argv) > 1 and sys.argv[1].isdigit():
-        iterations = int(sys.argv[1])
+            call_latencies_us.append((c_t1 - c_t0) * 1_000_000.0)
 
-    print("=" * 72)
-    print("⚡ ZeroMCP Micro-Benchmark Suite")
-    print(f"Iterations per target: {iterations:,} sequential tool calls")
-    print("=" * 72)
+        t_end_calls = time.perf_counter()
+        total_calls_sec = t_end_calls - t_start_calls
+        calls_per_sec = iterations / total_calls_sec if total_calls_sec > 0 else 0.0
 
-    results = []
+        proc.stdin.close()
+        rss_mb: Optional[float] = None
+        if hasattr(os, "wait4") and resource is not None:
+            _, status, rusage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            rss_mb = _extract_child_rss_mb(rusage)
+        else:
+            proc.wait()
 
-    # 1. Benchmark Python Reference
-    if os.path.exists(PY_TARGET):
-        print(f"⏱️  Benchmarking ZeroMCP Python (zeromcp.py)...")
-        res_py = run_benchmark([sys.executable, PY_TARGET], "ZeroMCP Python (Pure Stdlib)", iterations)
-        if res_py:
-            res_py["rss_mb"] = get_peak_rss_mb()
-            res_py["deps"] = 0
-            results.append(res_py)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Target exited with code {proc.returncode}")
 
-    # 2. Benchmark TypeScript Reference (if node >= 22.7, bun, or deno available)
-    node_bin = None
-    for p in ["/opt/homebrew/bin/node", "/usr/local/bin/node", "node"]:
+        call_latencies_us.sort()
+        p50 = call_latencies_us[int(len(call_latencies_us) * 0.50)]
+        p95 = call_latencies_us[min(len(call_latencies_us) - 1, int(len(call_latencies_us) * 0.95))]
+        p99 = call_latencies_us[min(len(call_latencies_us) - 1, int(len(call_latencies_us) * 0.99))]
+        mean_lat = sum(call_latencies_us) / len(call_latencies_us)
+
+        return {
+            "label": label,
+            "handshake_ms": t_handshake_ms,
+            "mean_latency_us": mean_lat,
+            "p50_us": p50,
+            "p95_us": p95,
+            "p99_us": p99,
+            "throughput_ops_sec": calls_per_sec,
+            "rss_mb": rss_mb,
+            "deps": 0,
+            "iterations": iterations,
+        }
+    except Exception as exc:
+        sys.stderr.write(f"[ZeroMCP-Bench] Target {label!r} verification failed: {exc}\n")
         try:
-            v_check = subprocess.run([p, "-v"], capture_output=True, text=True, timeout=2)
-            if v_check.returncode == 0:
-                node_bin = p
-                break
+            proc.kill()
+            proc.wait(timeout=2.0)
         except Exception:
             pass
+        return None
 
-    if node_bin and os.path.exists(TS_TARGET):
-        print(f"⏱️  Benchmarking ZeroMCP TypeScript (zeromcp.ts)...")
-        res_ts = run_benchmark([node_bin, "--experimental-strip-types", TS_TARGET], "ZeroMCP TypeScript (Zero node_modules)", iterations)
-        if res_ts:
-            res_ts["rss_mb"] = get_peak_rss_mb()
-            res_ts["deps"] = 0
-            results.append(res_ts)
 
-    # 3. Benchmark Rust Native (if compiled)
-    if os.path.exists(RS_TARGET):
-        print(f"⏱️  Benchmarking ZeroMCP Rust Native (zeromcp)...")
-        res_rs = run_benchmark([RS_TARGET], "ZeroMCP Rust Native", iterations)
-        if res_rs:
-            res_rs["rss_mb"] = get_peak_rss_mb()
-            res_rs["deps"] = 0
-            results.append(res_rs)
+def main() -> None:
+    iterations = 1000
+    if len(sys.argv) > 1:
+        try:
+            iterations = int(sys.argv[1])
+        except ValueError:
+            sys.stderr.write(f"Usage: python3 benchmarks/benchmark.py [iterations>=1] (got {sys.argv[1]!r})\n")
+            sys.exit(2)
+        if iterations < 1:
+            sys.stderr.write("Usage: python3 benchmarks/benchmark.py [iterations>=1] (iterations must be >= 1)\n")
+            sys.exit(2)
 
-    # Industry Reference Baselines (Official SDK Architecture)
-    official_python = {
-        "label": "Official Python SDK (mcp / Pydantic / AnyIO / Starlette)",
-        "handshake_ms": 140.0,
-        "mean_latency_us": 450.0,
-        "p50_us": 420.0,
-        "p95_us": 780.0,
-        "p99_us": 1200.0,
-        "throughput_ops_sec": 2200.0,
-        "rss_mb": 48.0,
-        "deps": 34,
-        "is_baseline": True
-    }
-
-    print("\n" + "=" * 72)
-    print("📊 BENCHMARK RESULTS MATRIX")
+    print("=" * 72)
+    print("⚡ ZeroMCP Micro-Benchmark Suite (Isolated Per-Process Peak RSS)")
+    print(f"Host: {platform.system()} {platform.machine()} | Python {platform.python_version()}")
+    print(f"Iterations per target: {iterations:,} verified eval_math tool calls")
     print("=" * 72)
 
-    headers = ["Implementation", "Deps", "Handshake (Cold)", "Latency (Mean)", "Throughput (calls/s)", "Peak RSS"]
-    print(f"{'Implementation':<35} | {'Deps':<5} | {'Handshake':<14} | {'Mean Latency':<12} | {'Throughput':<16} | {'Peak RSS':<8}")
+    results: List[Dict[str, Any]] = []
+    failed = False
+
+    if os.path.exists(PY_TARGET):
+        print("⏱️  Benchmarking ZeroMCP Python (zeromcp.py)...")
+        res_py = run_benchmark([sys.executable, PY_TARGET], "ZeroMCP Python (Pure Stdlib)", iterations)
+        if res_py:
+            results.append(res_py)
+        else:
+            failed = True
+
+    node_bin = None
+    for candidate in ("node", "/opt/homebrew/bin/node", "/usr/local/bin/node"):
+        resolved = shutil.which(candidate) if "/" not in candidate else (candidate if os.path.exists(candidate) else None)
+        if resolved:
+            try:
+                v_check = subprocess.run([resolved, "-v"], capture_output=True, text=True, timeout=2)
+                if v_check.returncode == 0:
+                    node_bin = resolved
+                    break
+            except Exception:
+                pass
+
+    if node_bin and os.path.exists(TS_TARGET):
+        print("⏱️  Benchmarking ZeroMCP TypeScript (zeromcp.ts)...")
+        res_ts = run_benchmark([node_bin, "--experimental-strip-types", TS_TARGET], "ZeroMCP TypeScript (Zero node_modules)", iterations)
+        if res_ts:
+            results.append(res_ts)
+        else:
+            failed = True
+
+    if os.path.exists(RS_TARGET):
+        print("⏱️  Benchmarking ZeroMCP Rust Native (zeromcp)...")
+        res_rs = run_benchmark([RS_TARGET], "ZeroMCP Rust Native", iterations)
+        if res_rs:
+            results.append(res_rs)
+        else:
+            failed = True
+
+    print("\n" + "=" * 72)
+    print("📊 MEASURED BENCHMARK RESULTS MATRIX")
+    print("=" * 72)
+    print(f"{'Implementation':<36} | {'Deps':<5} | {'Handshake':<12} | {'Mean Latency':<12} | {'Throughput':<16} | {'Peak RSS':<8}")
     print("-" * 105)
 
     for r in results:
-        print(f"{r['label']:<35} | {r['deps']:<5} | {r['handshake_ms']:>8.2f} ms     | {r['mean_latency_us']:>8.1f} µs   | {r['throughput_ops_sec']:>11,.0f} ops/s  | {r.get('rss_mb', 0):>6.1f} MB")
-
-    print("-" * 105)
-    print(f"{official_python['label'][:35]:<35} | {official_python['deps']:<5} | ~{official_python['handshake_ms']:>6.0f} ms     | ~{official_python['mean_latency_us']:>6.0f} µs   | ~{official_python['throughput_ops_sec']:>9,.0f} ops/s  | ~{official_python['rss_mb']:>4.0f} MB")
+        rss_str = f"{r['rss_mb']:>6.1f} MB" if r["rss_mb"] is not None else "    N/A "
+        print(
+            f"{r['label']:<36} | {r['deps']:<5} | {r['handshake_ms']:>7.2f} ms  | "
+            f"{r['mean_latency_us']:>8.1f} µs   | {r['throughput_ops_sec']:>10,.0f} ops/s  | {rss_str}"
+        )
     print("=" * 105)
 
-    # Emit Markdown table snippet
-    print("\n📋 Markdown Table for README.md:\n")
-    print("| Implementation | 3rd-Party Deps | Handshake Latency (Cold) | Per-Call Latency (Mean) | Throughput (Single-Core) | Baseline Memory (RSS) |")
+    print("\n📋 Markdown Table (Measured Locally):\n")
+    print("| Implementation | 3rd-Party Deps | Handshake Latency (Cold) | Per-Call Latency (Mean) | Throughput (Single-Core) | Peak RSS |")
     print("| :--- | :---: | :---: | :---: | :---: | :---: |")
     for r in results:
-        print(f"| **{r['label']}** | **0** | **{r['handshake_ms']:.1f} ms** | **{r['mean_latency_us']:.1f} µs** | **{r['throughput_ops_sec']:,.0f} calls/sec** | **{r.get('rss_mb', 0):.1f} MB** |")
-    print(f"| *Official Python SDK (`mcp` + Pydantic)* | *34+ packages* | *~140 ms* | *~450 µs* | *~2,200 calls/sec* | *~48 MB* |")
+        rss_md = f"{r['rss_mb']:.1f} MB" if r["rss_mb"] is not None else "N/A"
+        print(
+            f"| **{r['label']}** | **0** | **{r['handshake_ms']:.1f} ms** | **{r['mean_latency_us']:.1f} µs** | "
+            f"**{r['throughput_ops_sec']:,.0f} calls/sec** | **{rss_md}** |"
+        )
     print("\n")
+
+    if failed or not results:
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

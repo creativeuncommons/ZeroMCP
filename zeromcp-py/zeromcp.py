@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """ZeroMCP: Ultra-lean, zero-dependency Model Context Protocol server (stdio, Python 3.10+ / 3.8+)."""
-import sys, os, json, ast, math, operator as op, platform
+import sys, os, re, json, ast, math, time, operator as op, platform
 from typing import Any, Dict, List, Optional, Tuple
 
 PARSE_ERR, INVALID_REQ, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERR = -32700, -32600, -32601, -32602, -32603
 MAX_FRAME_SIZE, MAX_MATH_LEN, MAX_BATCH = 10 * 1024 * 1024, 1024, 100
+SUPPORTED_SCHEMA_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object", "null"})
+SUPPORTED_SCHEMA_KEYWORDS = frozenset({
+    "type", "description", "title", "default", "properties", "required",
+    "enum", "minimum", "maximum", "minLength", "maxLength", "items", "additionalProperties"
+})
 
 _WIRE_STDOUT = None
 STATE = {"phase": "UNINITIALIZED"}  # UNINITIALIZED -> NEGOTIATED -> INITIALIZED
@@ -12,6 +17,7 @@ SAFE_OPS = {
     ast.Add: op.add, ast.Sub: op.sub, ast.Mult: op.mul, ast.Div: op.truediv,
     ast.Mod: op.mod, ast.Pow: op.pow, ast.USub: op.neg, ast.UAdd: op.pos
 }
+
 
 def safe_eval_math(expr: str) -> str:
     """Evaluates arithmetic safely; IEEE-754 double precision; rejects complex and non-finite outputs."""
@@ -21,7 +27,10 @@ def safe_eval_math(expr: str) -> str:
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
                 raise ValueError(f"Disallowed constant: {type(node.value).__name__}")
-            val = float(node.value)
+            try:
+                val = float(node.value)
+            except OverflowError:
+                raise ValueError("int too large to convert to float") from None
             if not math.isfinite(val): raise ValueError("Non-finite constant disallowed")
             return val
         if isinstance(node, ast.BinOp) and type(node.op) in SAFE_OPS:
@@ -38,44 +47,98 @@ def safe_eval_math(expr: str) -> str:
     if not math.isfinite(v): raise ValueError("Complex or non-finite numbers unsupported")
     return str(int(v)) if v.is_integer() and abs(v) < 2**53 else str(v)
 
+
 TOOLS = {
     "echo": {
         "description": "Echoes back the input message",
         "inputSchema": {"type": "object", "properties": {"message": {"type": "string"}}, "required": ["message"]},
         "handler": lambda a: str(a["message"]),
-        "required_scopes": []
+        "required_scopes": [],
+        "builtin": True,
     },
     "eval_math": {
         "description": "Safely evaluates IEEE-754 double precision arithmetic (+, -, *, /, %, **)",
         "inputSchema": {"type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]},
         "handler": lambda a: safe_eval_math(a["expression"]),
-        "required_scopes": []
+        "required_scopes": [],
+        "builtin": True,
     },
     "system_info": {
         "description": "Returns host platform, architecture, and runtime telemetry",
         "inputSchema": {"type": "object", "properties": {}},
         "handler": lambda a: json.dumps({"system": platform.system(), "machine": platform.machine(), "python": platform.python_version()}),
-        "required_scopes": []
+        "required_scopes": [],
+        "builtin": True,
     }
 }
 
+
+def _validate_schema_definition(schema: Any, path: str = "inputSchema") -> None:
+    if not isinstance(schema, dict):
+        raise ValueError(f"{path} must be a JSON Schema object")
+    for kw in schema.keys():
+        if kw not in SUPPORTED_SCHEMA_KEYWORDS:
+            raise ValueError(f"Unsupported JSON Schema keyword {kw!r} at {path}")
+    if "type" in schema:
+        ptype = schema["type"]
+        if not isinstance(ptype, str) or ptype not in SUPPORTED_SCHEMA_TYPES:
+            raise ValueError(f"Unsupported schema type {ptype!r} at {path}")
+    if "required" in schema:
+        req = schema["required"]
+        if not isinstance(req, list) or not all(isinstance(r, str) for r in req):
+            raise ValueError(f"{path}.required must be a list of strings")
+    if "enum" in schema:
+        if not isinstance(schema["enum"], list) or len(schema["enum"]) == 0:
+            raise ValueError(f"{path}.enum must be a non-empty list")
+    for bound_kw in ("minimum", "maximum"):
+        if bound_kw in schema:
+            bv = schema[bound_kw]
+            if isinstance(bv, bool) or not isinstance(bv, (int, float)) or not math.isfinite(float(bv)):
+                raise ValueError(f"{path}.{bound_kw} must be a finite number")
+    for len_kw in ("minLength", "maxLength"):
+        if len_kw in schema:
+            lv = schema[len_kw]
+            if isinstance(lv, bool) or not isinstance(lv, int) or lv < 0:
+                raise ValueError(f"{path}.{len_kw} must be a non-negative integer")
+    if "additionalProperties" in schema and not isinstance(schema["additionalProperties"], bool):
+        raise ValueError(f"{path}.additionalProperties must be a boolean")
+    if "properties" in schema:
+        props = schema["properties"]
+        if not isinstance(props, dict):
+            raise ValueError(f"{path}.properties must be an object")
+        for pname, pspec in props.items():
+            if not isinstance(pname, str):
+                raise ValueError(f"{path}.properties keys must be strings")
+            _validate_schema_definition(pspec, f"{path}.properties.{pname}")
+    if "items" in schema:
+        _validate_schema_definition(schema["items"], f"{path}.items")
+
+
 def register_tool(name: str, description: str, input_schema: dict, handler, required_scopes: Optional[List[str]] = None):
-    """Programmatically registers or overrides a tool with optional fine-grained access control (FGAC) scopes."""
+    """Programmatically registers or overrides a tool with validated schema and optional FGAC scopes."""
+    _validate_schema_definition(input_schema, "inputSchema")
+    if "type" in input_schema and input_schema["type"] != "object":
+        raise ValueError("Top-level inputSchema type must be 'object'")
     TOOLS[name] = {
         "description": description,
         "inputSchema": input_schema,
         "handler": handler,
-        "required_scopes": [str(s) for s in (required_scopes or [])]
+        "required_scopes": [str(s) for s in (required_scopes or [])],
+        "builtin": False,
     }
 
-# Optional Content-Addressed Storage (CAS) Engine
+
+# Optional Content-Addressed Storage (CAS) Engine (opt-in via ZEROMCP_CAS_ENABLED=1)
 try:
     from zeromcp_cas import ZeroMCPCAS
     CAS_ENGINE = ZeroMCPCAS()
 except Exception:
     CAS_ENGINE = None
 
-if CAS_ENGINE and CAS_ENGINE.enabled:
+def register_cas_tools() -> None:
+    """Registers built-in CAS inspection tools when CAS_ENGINE is enabled."""
+    if not (CAS_ENGINE and CAS_ENGINE.enabled):
+        return
     TOOLS["cas_fetch"] = {
         "description": "Retrieves targeted byte or line slice from an offloaded CAS payload",
         "inputSchema": {
@@ -91,9 +154,11 @@ if CAS_ENGINE and CAS_ENGINE.enabled:
         "handler": lambda a: json.dumps(CAS_ENGINE.retrieve(
             str(a["hash"]),
             max(0, int(a.get("offset", 0))),
-            min(65536, max(1, int(a.get("limit", 4096)))),
+            min(262144, max(1, int(a.get("limit", 4096)))),
             str(a.get("mode", "bytes"))
-        ), indent=2)
+        ), indent=2),
+        "required_scopes": [],
+        "builtin": True,
     }
     TOOLS["cas_search"] = {
         "description": "Searches for matching lines inside an offloaded CAS payload with context lines",
@@ -112,13 +177,21 @@ if CAS_ENGINE and CAS_ENGINE.enabled:
             str(a["query"]),
             min(100, max(1, int(a.get("max_matches", 10)))),
             min(20, max(0, int(a.get("context_lines", 2))))
-        ), indent=2)
+        ), indent=2),
+        "required_scopes": [],
+        "builtin": True,
     }
     TOOLS["cas_stats"] = {
         "description": "Returns storage usage metrics of the Content-Addressed Store",
         "inputSchema": {"type": "object", "properties": {}},
-        "handler": lambda a: json.dumps(CAS_ENGINE.stats(), indent=2)
+        "handler": lambda a: json.dumps(CAS_ENGINE.stats(include_local_path=False), indent=2),
+        "required_scopes": [],
+        "builtin": True,
     }
+
+
+register_cas_tools()
+
 
 def make_resp(req_id: Any, result: Optional[Any] = None, error: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     p: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id}
@@ -126,23 +199,85 @@ def make_resp(req_id: Any, result: Optional[Any] = None, error: Optional[Dict[st
     else: p["result"] = result if result is not None else {}
     return p
 
-def validate_schema(tool_name: str, args: Any) -> Optional[str]:
-    if not isinstance(args, dict): return "Tool arguments must be an object"
-    schema = TOOLS[tool_name]["inputSchema"]
-    for req in schema.get("required", []):
-        if req not in args: return f"Missing required property '{req}'"
-    for prop, spec in schema.get("properties", {}).items():
-        if prop in args:
-            expected_type = spec.get("type")
-            if expected_type == "string" and not isinstance(args[prop], str):
-                return f"Property '{prop}' must be a string"
-            elif expected_type == "integer" and (isinstance(args[prop], bool) or not isinstance(args[prop], int)):
-                return f"Property '{prop}' must be an integer"
+
+def _validate_value_against_schema(val: Any, spec: Dict[str, Any], label: str) -> Optional[str]:
+    expected_type = spec.get("type")
+    if expected_type == "string" and not isinstance(val, str):
+        return f"Property '{label}' must be a string"
+    if expected_type == "integer" and (isinstance(val, bool) or not isinstance(val, int)):
+        return f"Property '{label}' must be an integer"
+    if expected_type == "number":
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return f"Property '{label}' must be a finite number"
+        try:
+            is_fin = math.isfinite(val) if isinstance(val, float) else math.isfinite(float(val))
+        except OverflowError:
+            is_fin = False
+        if not is_fin:
+            return f"Property '{label}' must be a finite number"
+    if expected_type == "boolean" and not isinstance(val, bool):
+        return f"Property '{label}' must be a boolean"
+    if expected_type == "array" and not isinstance(val, list):
+        return f"Property '{label}' must be an array"
+    if expected_type == "object" and not isinstance(val, dict):
+        return f"Property '{label}' must be an object"
+    if expected_type == "null" and val is not None:
+        return f"Property '{label}' must be null"
+
+    if "enum" in spec:
+        allowed = spec["enum"]
+        # Enforce strict bool-vs-int distinction in enum membership
+        if not any(type(val) is type(cand) and val == cand if isinstance(val, bool) or isinstance(cand, bool) else val == cand for cand in allowed):
+            return f"Property '{label}' must be one of {allowed!r}"
+
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if "minimum" in spec and val < spec["minimum"]:
+            return f"Property '{label}' must be >= {spec['minimum']}"
+        if "maximum" in spec and val > spec["maximum"]:
+            return f"Property '{label}' must be <= {spec['maximum']}"
+
+    if isinstance(val, str):
+        if "minLength" in spec and len(val) < int(spec["minLength"]):
+            return f"Property '{label}' must have length >= {spec['minLength']}"
+        if "maxLength" in spec and len(val) > int(spec['maxLength']):
+            return f"Property '{label}' must have length <= {spec['maxLength']}"
+
+    if isinstance(val, list) and "items" in spec and isinstance(spec["items"], dict):
+        for idx, elem in enumerate(val):
+            err = _validate_value_against_schema(elem, spec["items"], f"{label}[{idx}]")
+            if err:
+                return err
+
+    if isinstance(val, dict):
+        for req in spec.get("required", []):
+            if req not in val:
+                return f"Missing required property '{req}'" if label == "__root__" else f"Missing required property '{label}.{req}'"
+        props = spec.get("properties", {})
+        if spec.get("additionalProperties") is False:
+            extra = [k for k in val.keys() if k not in props]
+            if extra:
+                return f"Unexpected additional property '{extra[0]}'"
+        for prop, pspec in props.items():
+            if prop in val and isinstance(pspec, dict):
+                child_label = prop if label == "__root__" else f"{label}.{prop}"
+                err = _validate_value_against_schema(val[prop], pspec, child_label)
+                if err:
+                    return err
+
     return None
+
+
+def validate_schema(tool_name: str, args: Any) -> Optional[str]:
+    if not isinstance(args, dict):
+        return "Tool arguments must be an object"
+    schema = TOOLS[tool_name]["inputSchema"]
+    return _validate_value_against_schema(args, schema, "__root__")
+
 
 def parse_scope_segments(s: str) -> List[str]:
     """Normalizes hierarchical scope strings (. and : delimiters) into canonical segments."""
     return [seg for seg in s.replace(".", ":").split(":") if seg]
+
 
 def scope_matches(grant_segs: List[str], req_segs: List[str]) -> bool:
     """Evaluates whether a granted scope pattern covers a required scope."""
@@ -163,15 +298,16 @@ def scope_matches(grant_segs: List[str], req_segs: List[str]) -> bool:
         return False
     return True
 
+
 def check_scope_authorized(required_scopes: list, granted_scopes: list, tool_name: Optional[str] = None) -> bool:
     """
     Verifies that client's granted scopes satisfy tool's required scopes with:
-    - Hierarchical dot/colon delimiter parsing (e.g. workspace.finance:read vs workspace.*).
-    - Explicit scope negation / restriction support (e.g. ['tools:*', '!tools:execute_shell']).
-    - Sub-5 microsecond deterministic evaluation.
+    - Fail-closed handling under ZEROMCP_AUTH_SECRET or ZEROMCP_STRICT_SCOPES=1.
+    - Hierarchical dot/colon delimiter parsing and explicit scope negation (!).
     """
+    is_auth_or_strict = bool(os.environ.get("ZEROMCP_AUTH_SECRET")) or os.environ.get("ZEROMCP_STRICT_SCOPES") == "1"
     if not granted_scopes:
-        return False if required_scopes else True
+        return False if (required_scopes or is_auth_or_strict) else True
 
     parsed_pos: List[List[str]] = []
     parsed_neg: List[List[str]] = []
@@ -194,8 +330,8 @@ def check_scope_authorized(required_scopes: list, granted_scopes: list, tool_nam
 
     effective_reqs = list(required_scopes) if required_scopes else []
     if not effective_reqs:
-        # In authenticated mode (auth_secret or strict scopes), require positive grant
-        if os.environ.get("ZEROMCP_AUTH_SECRET") or os.environ.get("ZEROMCP_STRICT_SCOPES") == "1":
+        # In authenticated/strict mode, require an explicit positive grant matching tools:<name>
+        if is_auth_or_strict:
             if not parsed_pos:
                 return False
             tool_scope_segs = parse_scope_segments(f"tools:{tool_name}" if tool_name else "tools:*")
@@ -221,6 +357,27 @@ def check_scope_authorized(required_scopes: list, granted_scopes: list, tool_nam
             return False
 
     return True
+
+
+def _check_session_token_active() -> Optional[str]:
+    """Enforces session capability token presence & continuous expiration check."""
+    has_secret = bool(os.environ.get("ZEROMCP_AUTH_SECRET"))
+    if STATE.get("token_verified") and isinstance(STATE.get("token_claims"), dict):
+        claims = STATE["token_claims"]
+        exp = claims.get("exp")
+        if exp is None or isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(float(exp)):
+            STATE["token_verified"] = False
+            STATE["client_scopes"] = []
+            return "Authentication failed: malformed session expiration claim"
+        if time.time() >= float(exp):
+            STATE["token_verified"] = False
+            STATE["client_scopes"] = []
+            return f"Authentication failed: capability token expired at {exp}"
+        return None
+    if has_secret:
+        return "Authentication required: verified capability token expired or missing"
+    return None
+
 
 def get_client_scopes(params: Any) -> list:
     """Extracts client scopes from verified token claims, session state, or environment."""
@@ -252,6 +409,34 @@ def get_client_scopes(params: Any) -> list:
         return [s.strip() for s in env_scopes.split(",") if s.strip()]
 
     return ["*"]
+
+
+def _is_auth_or_strict_mode() -> bool:
+    return bool(os.environ.get("ZEROMCP_AUTH_SECRET")) or os.environ.get("ZEROMCP_STRICT_SCOPES") == "1"
+
+
+def _check_cas_acl(hash_arg: str, client_scopes: list) -> Optional[str]:
+    """Verifies tenant and producing-tool scope authority for CAS blob access."""
+    if not CAS_ENGINE:
+        return None
+    auth_or_strict = _is_auth_or_strict_mode()
+    acl = CAS_ENGINE.get_acl(hash_arg)
+    if not acl:
+        if auth_or_strict:
+            return "Forbidden: missing or invalid CAS ACL metadata"
+        return None
+    acl_tenant = acl.get("tenant_id")
+    caller_tenant = (STATE.get("token_claims") or {}).get("tenant_id") if STATE.get("token_verified") else None
+    if acl_tenant is not None and caller_tenant != acl_tenant:
+        return "Forbidden: CAS reference belongs to another tenant"
+    if auth_or_strict and caller_tenant is not None and acl_tenant is None:
+        return "Forbidden: CAS reference is not bound to caller tenant"
+    acl_scopes = acl.get("required_scopes") or []
+    acl_tool = acl.get("tool_name")
+    if (acl_scopes or acl_tool or auth_or_strict) and not check_scope_authorized(acl_scopes, client_scopes, tool_name=acl_tool):
+        return "Forbidden: insufficient scopes to read referenced CAS payload"
+    return None
+
 
 def handle_single_request(msg: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(msg, dict):
@@ -313,8 +498,9 @@ def handle_single_request(msg: Any) -> Optional[Dict[str, Any]]:
                     claims = verify_token(raw_token, auth_secret)
                     STATE["token_claims"] = claims
                     STATE["token_verified"] = True
-                    if isinstance(claims.get("scopes"), list):
-                        STATE["client_scopes"] = [str(s) for s in claims["scopes"]]
+                    STATE["client_scopes"] = (
+                        [str(s) for s in claims["scopes"]] if isinstance(claims.get("scopes"), list) else []
+                    )
                 except Exception as e:
                     return make_resp(req_id, error={"code": INVALID_PARAMS, "message": f"Authentication failed: {str(e)[:256]}"})
             elif raw_token:
@@ -325,13 +511,13 @@ def handle_single_request(msg: Any) -> Optional[Dict[str, Any]]:
                     _, claims = decode_unverified(raw_token)
                     STATE["token_claims"] = claims
                     STATE["token_verified"] = False
-                    if isinstance(claims.get("scopes"), list) and not os.environ.get("ZEROMCP_STRICT_SCOPES"):
+                    if isinstance(claims.get("scopes"), list) and os.environ.get("ZEROMCP_STRICT_SCOPES") != "1":
                         STATE["client_scopes"] = [str(s) for s in claims["scopes"]]
                 except Exception:
                     pass
-            elif isinstance(client.get("scopes"), list):
+            elif isinstance(client.get("scopes"), list) and os.environ.get("ZEROMCP_STRICT_SCOPES") != "1":
                 STATE["client_scopes"] = [str(s) for s in client["scopes"]]
-            elif isinstance(params.get("_meta"), dict) and isinstance(params["_meta"].get("scopes"), list):
+            elif isinstance(params.get("_meta"), dict) and isinstance(params["_meta"].get("scopes"), list) and os.environ.get("ZEROMCP_STRICT_SCOPES") != "1":
                 STATE["client_scopes"] = [str(s) for s in params["_meta"]["scopes"]]
 
             STATE["phase"] = "NEGOTIATED"
@@ -340,6 +526,9 @@ def handle_single_request(msg: Any) -> Optional[Dict[str, Any]]:
         if STATE["phase"] != "INITIALIZED" and method.startswith("tools/"):
             return make_resp(req_id, error={"code": INVALID_REQ, "message": "Server uninitialized: initialize handshake required"})
         if method == "tools/list":
+            auth_err = _check_session_token_active()
+            if auth_err:
+                return make_resp(req_id, error={"code": INVALID_PARAMS, "message": auth_err})
             client_scopes = get_client_scopes(params)
             filter_unauth = os.environ.get("ZEROMCP_FILTER_UNAUTHORIZED_TOOLS") == "1" or (isinstance(params, dict) and params.get("filter_unauthorized") is True)
             tools_out = []
@@ -353,10 +542,13 @@ def handle_single_request(msg: Any) -> Optional[Dict[str, Any]]:
                 tools_out.append(item)
             return make_resp(req_id, result={"tools": tools_out})
         if method == "tools/call":
+            auth_err = _check_session_token_active()
+            if auth_err:
+                return make_resp(req_id, error={"code": INVALID_PARAMS, "message": auth_err})
             tool_name = params.get("name")
             if not isinstance(tool_name, str) or tool_name not in TOOLS:
                 return make_resp(req_id, error={"code": INVALID_PARAMS, "message": f"Tool '{str(tool_name)[:64]}' not found"})
-            
+
             tool_entry = TOOLS[tool_name]
             req_scopes = tool_entry.get("required_scopes", [])
             client_scopes = get_client_scopes(params)
@@ -366,11 +558,30 @@ def handle_single_request(msg: Any) -> Optional[Dict[str, Any]]:
             tool_args = {} if params.get("arguments") is None else params.get("arguments")
             schema_err = validate_schema(tool_name, tool_args)
             if schema_err: return make_resp(req_id, error={"code": INVALID_PARAMS, "message": schema_err})
+
+            if tool_name in ("cas_fetch", "cas_search"):
+                cas_err = _check_cas_acl(str(tool_args.get("hash", "")), client_scopes)
+                if cas_err:
+                    return make_resp(req_id, error={"code": INVALID_PARAMS, "message": cas_err})
+
             try:
-                raw_res = str(TOOLS[tool_name]["handler"](tool_args))
+                raw_res = str(tool_entry["handler"](tool_args))
                 if CAS_ENGINE and CAS_ENGINE.enabled and not tool_name.startswith("cas_"):
                     try:
-                        sha256, fpath, b_len, stored = CAS_ENGINE.store(raw_res)
+                        caller_tenant = (STATE.get("token_claims") or {}).get("tenant_id") if STATE.get("token_verified") else None
+                        auth_or_strict = _is_auth_or_strict_mode()
+                        effective_scopes = (
+                            list(req_scopes)
+                            if req_scopes
+                            else ([f"tools:{tool_name}"] if auth_or_strict else [])
+                        )
+                        sha256, fpath, b_len, stored = CAS_ENGINE.store(
+                            raw_res,
+                            tenant_id=caller_tenant,
+                            required_scopes=effective_scopes,
+                            tool_name=tool_name,
+                            require_acl=auth_or_strict,
+                        )
                         if stored:
                             summary_txt = CAS_ENGINE.format_pointer_summary(sha256, fpath, raw_res)
                             return make_resp(req_id, result={
@@ -380,15 +591,24 @@ def handle_single_request(msg: Any) -> Optional[Dict[str, Any]]:
                                 "cas_bytes": b_len
                             })
                     except Exception as cas_err:
-                        sys.stderr.write(f"[ZeroMCP-CAS] Store fallback: {str(cas_err)[:256]}\n")
+                        sys.stderr.write(f"[ZeroMCP-CAS] Store fallback ({type(cas_err).__name__})\n")
                 return make_resp(req_id, result={"content": [{"type": "text", "text": raw_res}], "isError": False})
+            except (ValueError, OverflowError) as e:
+                if tool_entry.get("builtin") is True:
+                    msg_txt = "int too large to convert to float" if isinstance(e, OverflowError) else str(e)[:256]
+                    return make_resp(req_id, result={"content": [{"type": "text", "text": f"Error: {msg_txt}"}], "isError": True})
+                detail = f": {str(e)[:256]}" if os.environ.get("ZEROMCP_VERBOSE_ERRORS") == "1" else ""
+                sys.stderr.write(f"[ZeroMCP-Tool] Input error in '{tool_name}': {type(e).__name__}{detail}\n")
+                return make_resp(req_id, result={"content": [{"type": "text", "text": "Error: Invalid tool input"}], "isError": True})
             except Exception as e:
-                return make_resp(req_id, result={"content": [{"type": "text", "text": f"Error: {str(e)[:256]}"}], "isError": True})
-                return make_resp(req_id, result={"content": [{"type": "text", "text": f"Error: {e}"}], "isError": True})
+                detail = f": {str(e)[:256]}" if os.environ.get("ZEROMCP_VERBOSE_ERRORS") == "1" else ""
+                sys.stderr.write(f"[ZeroMCP-Tool] Unhandled error in '{tool_name}': {type(e).__name__}{detail}\n")
+                return make_resp(req_id, result={"content": [{"type": "text", "text": "Error: Tool execution failed"}], "isError": True})
         return make_resp(req_id, error={"code": METHOD_NOT_FOUND, "message": f"Method '{str(method)[:64]}' not found"})
     except Exception as e:
         sys.stderr.write(f"[ZeroMCP-Core] Request exception: {e}\n")
         return make_resp(req_id, error={"code": INTERNAL_ERR, "message": "Internal error"})
+
 
 def emit_frame(payload: Any):
     try:
@@ -397,12 +617,14 @@ def emit_frame(payload: Any):
         _WIRE_STDOUT.flush()
     except (BrokenPipeError, OSError): os._exit(0)
 
+
 def setup_transport():
     global _WIRE_STDOUT
     try:
         _WIRE_STDOUT = os.fdopen(os.dup(1), "wb")
         os.dup2(2, 1); sys.stdout = sys.stderr
     except Exception as e: sys.stderr.write(f"ZeroMCP Fatal: {e}\n"); os._exit(1)
+
 
 def run_stdio():
     setup_transport()
@@ -442,15 +664,28 @@ def run_stdio():
                 if len(parsed) > MAX_BATCH:
                     emit_frame(make_resp(None, error={"code": INVALID_REQ, "message": f"Batch size exceeds maximum of {MAX_BATCH}"}))
                     continue
-                resps = [handle_single_request(item) for item in parsed]
-                active_resps = [r for r in resps if r is not None]
-                if active_resps: emit_frame(active_resps)
+                active_resps: List[Dict[str, Any]] = []
+                batch_bytes = 2
+                for item in parsed:
+                    r = handle_single_request(item)
+                    if r is None:
+                        continue
+                    r_bytes = len(json.dumps(r, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+                    if batch_bytes + r_bytes + 2 > MAX_FRAME_SIZE:
+                        r = make_resp(r.get("id"), error={"code": INTERNAL_ERR, "message": "Response exceeded maximum frame size"})
+                        r_bytes = len(json.dumps(r, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+                    if batch_bytes + r_bytes + 2 <= MAX_FRAME_SIZE:
+                        active_resps.append(r)
+                        batch_bytes += r_bytes + 1
+                if active_resps:
+                    emit_frame(active_resps)
             else:
                 resp = handle_single_request(parsed)
                 if resp is not None: emit_frame(resp)
         except Exception as e:
             sys.stderr.write(f"[ZeroMCP-Core] Unhandled error: {e}\n")
             emit_frame(make_resp(None, error={"code": INTERNAL_ERR, "message": "Internal error"}))
+
 
 def print_claude_config(server_name: str = "zeromcp"):
     """Outputs ready-to-paste Claude Desktop configuration JSON with absolute paths."""
@@ -464,56 +699,67 @@ def print_claude_config(server_name: str = "zeromcp"):
     }
     print(json.dumps(config, indent=2))
 
-def list_tools():
-    """Prints a clean, human-readable table of all registered tools."""
+
+def list_tools(show_schema: bool = False):
+    """Prints a human-readable summary (and full inputSchema when --schema is passed) of registered tools."""
     print(f"\n📦 Registered ZeroMCP Tools ({len(TOOLS)} total):")
     print("=" * 65)
     for name, spec in sorted(TOOLS.items()):
         desc = spec.get("description", "No description")
         schema = spec.get("inputSchema", {})
-        props = list(schema.get("properties", {}).keys())
+        props = schema.get("properties", {})
         req = set(schema.get("required", []))
-        params_str = ", ".join(f"{p}*" if p in req else p for p in props) or "none"
+        param_parts = []
+        for p, pspec in props.items():
+            ptype = pspec.get("type", "any") if isinstance(pspec, dict) else "any"
+            star = "*" if p in req else ""
+            param_parts.append(f"{p}{star}: {ptype}")
+        params_str = ", ".join(param_parts) or "none"
         print(f"• {name}")
         print(f"  Description: {desc}")
         print(f"  Parameters:  {params_str} (* = required)")
+        if show_schema:
+            schema_txt = json.dumps(schema, indent=2).replace("\n", "\n    ")
+            print(f"  inputSchema: {schema_txt}")
         print("-" * 65)
 
-def call_tool_cli(tool_name: str, args_input: str, raise_on_error: bool = False):
-    """Executes a tool directly from CLI with flexible JSON or raw shorthand input."""
+
+def call_tool_cli(tool_name: str, args_input: Optional[str], raise_on_error: bool = False):
+    """Executes a tool directly from CLI with JSON object or verbatim single-argument shorthand."""
     if tool_name not in TOOLS:
         msg = f"Error: Tool '{tool_name}' not found. Available: {', '.join(TOOLS.keys())}"
         if raise_on_error:
             raise ValueError(msg)
         sys.stderr.write(f"❌ {msg}\n")
         sys.exit(1)
-    
+
     args = {}
-    trimmed = args_input.strip() if args_input else ""
-    if trimmed.startswith("{") and trimmed.endswith("}"):
-        try:
-            args = json.loads(trimmed)
-        except Exception as e:
-            msg = f"Error parsing JSON arguments: {e}"
-            if raise_on_error:
-                raise ValueError(msg)
-            sys.stderr.write(f"❌ {msg}\n")
-            sys.exit(1)
-    elif trimmed:
-        # Ergonomic shorthand auto-mapping from inputSchema
-        req_props = TOOLS[tool_name].get("inputSchema", {}).get("required", [])
-        if len(req_props) == 1:
-            args = {req_props[0]: trimmed}
-        elif tool_name == "eval_math":
-            args = {"expression": trimmed}
-        elif tool_name == "echo":
-            args = {"message": trimmed}
+    if args_input is not None:
+        trimmed = args_input.strip()
+        if trimmed.startswith("{") and trimmed.endswith("}"):
+            try:
+                args = json.loads(trimmed)
+            except Exception as e:
+                msg = f"Error parsing JSON arguments: {e}"
+                if raise_on_error:
+                    raise ValueError(msg)
+                sys.stderr.write(f"❌ {msg}\n")
+                sys.exit(1)
         else:
-            msg = f"Error: Tool requires structured JSON: '{trimmed}'"
-            if raise_on_error:
-                raise ValueError(msg)
-            sys.stderr.write(f"❌ {msg}\n")
-            sys.exit(1)
+            # Ergonomic shorthand preserves exact unmodified raw string (including spaces or "")
+            req_props = TOOLS[tool_name].get("inputSchema", {}).get("required", [])
+            if len(req_props) == 1:
+                args = {req_props[0]: args_input}
+            elif tool_name == "eval_math":
+                args = {"expression": args_input}
+            elif tool_name == "echo":
+                args = {"message": args_input}
+            elif trimmed:
+                msg = f"Error: Tool requires structured JSON: '{trimmed}'"
+                if raise_on_error:
+                    raise ValueError(msg)
+                sys.stderr.write(f"❌ {msg}\n")
+                sys.exit(1)
 
     val_err = validate_schema(tool_name, args)
     if val_err:
@@ -533,6 +779,7 @@ def call_tool_cli(tool_name: str, args_input: str, raise_on_error: bool = False)
             raise RuntimeError(msg)
         sys.stderr.write(f"❌ {msg}\n")
         sys.exit(1)
+
 
 def run_repl():
     """Interactive developer console for testing tools without raw JSON-RPC."""
@@ -554,7 +801,7 @@ def run_repl():
                 print(TOOLS["system_info"]["handler"]({}))
                 continue
             if line.startswith("echo "):
-                print(TOOLS["echo"]["handler"]({"message": line[5:].strip()}))
+                print(TOOLS["echo"]["handler"]({"message": line[5:]}))
                 continue
             if line.startswith("eval "):
                 try:
@@ -565,7 +812,7 @@ def run_repl():
             parts = line.split(maxsplit=2)
             if parts[0] == "call":
                 tool = parts[1] if len(parts) > 1 else ""
-                args_raw = parts[2] if len(parts) > 2 else ""
+                args_raw = parts[2] if len(parts) > 2 else None
                 try:
                     call_tool_cli(tool, args_raw, raise_on_error=True)
                 except Exception as e:
@@ -577,6 +824,7 @@ def run_repl():
             break
         except Exception as e:
             print(f"Console Exception: {e}")
+
 
 def handle_cli():
     """Parses developer ergonomics CLI flags."""
@@ -590,7 +838,7 @@ def handle_cli():
         server_name = args[1] if len(args) > 1 else "zeromcp"
         print_claude_config(server_name)
     elif cmd in ("--list", "-l", "list"):
-        list_tools()
+        list_tools(show_schema=("--schema" in args[1:]))
     elif cmd in ("--repl", "-i", "repl", "console"):
         run_repl()
     elif cmd in ("--call", "-c", "call"):
@@ -598,36 +846,50 @@ def handle_cli():
             sys.stderr.write("Usage: python3 zeromcp.py --call <tool_name> ['<args>' | '{\"arg\": \"val\"}']\n")
             sys.exit(1)
         tool_name = args[1]
-        args_input = args[2] if len(args) > 2 else ""
+        args_input = args[2] if len(args) > 2 else None
         call_tool_cli(tool_name, args_input)
     elif cmd in ("--cas-stats", "cas-stats"):
         if CAS_ENGINE:
-            print(json.dumps(CAS_ENGINE.stats(), indent=2))
+            print(json.dumps(CAS_ENGINE.stats(include_local_path=True), indent=2))
         else:
-            print("ZeroMCP CAS Engine is disabled or unavailable.")
+            print("ZeroMCP CAS Engine is unavailable.")
     elif cmd in ("--cas-gc", "cas-gc"):
-        max_days = int(args[1]) if len(args) > 1 and re.match(r"^\d+$", args[1]) else 7
+        if len(args) > 1:
+            raw_days = args[1]
+            if not (raw_days.isascii() and raw_days.isdigit()) or len(raw_days) > 5:
+                sys.stderr.write("Usage: python3 zeromcp.py --cas-gc [days] (days must be an integer 0..36500)\n")
+                sys.exit(2)
+            try:
+                max_days = int(raw_days)
+            except ValueError:
+                sys.stderr.write("Usage: python3 zeromcp.py --cas-gc [days] (days must be an integer 0..36500)\n")
+                sys.exit(2)
+            if max_days > 36500:
+                sys.stderr.write("Usage: python3 zeromcp.py --cas-gc [days] (days must be an integer 0..36500)\n")
+                sys.exit(2)
+        else:
+            max_days = 7
         if CAS_ENGINE:
             res = CAS_ENGINE.gc(max_age_days=max_days)
             print(f"🧹 CAS Garbage Collection: Removed {res['removed_count']} files, reclaimed {res['reclaimed_bytes']:,} bytes.")
         else:
-            print("ZeroMCP CAS Engine is disabled or unavailable.")
+            print("ZeroMCP CAS Engine is unavailable.")
     elif cmd in ("--help", "-h", "help"):
         print("ZeroMCP: Ultra-lean Model Context Protocol Server")
         print("\nCommands:")
-        print("  (no args)             Run in production stdio JSON-RPC mode")
-        print("  --list, -l            List all registered tools and their schemas")
-        print("  --call, -c <tool> [a] Call a tool directly with shorthand argument or JSON")
-        print("  --repl, -i            Interactive developer console for testing tools")
-        print("  --print-config        Output copy-paste claude_desktop_config.json block")
-        print("  --cas-stats           Show Content-Addressed Store telemetry and usage")
-        print("  --cas-gc [days]       Prune CAS storage files older than N days (default 7)")
+        print("  (no args)                 Run in production stdio JSON-RPC mode")
+        print("  --list, -l [--schema]     List registered tools, parameter types, and optional full JSON schema")
+        print("  --call, -c <tool> [args]  Call a tool directly with shorthand argument or JSON")
+        print("  --repl, -i                Interactive developer console for testing tools")
+        print("  --print-config            Output copy-paste claude_desktop_config.json block")
+        print("  --cas-stats               Show Content-Addressed Store telemetry and usage")
+        print("  --cas-gc [days]           Prune CAS storage files older than N days (default 7)")
     elif cmd.startswith("-"):
         sys.stderr.write(f"Unknown option '{cmd}'. See --help for available commands.\n")
         sys.exit(2)
     else:
-        # Default to stdio if unexpected non-flag argument passed (for client compatibility)
         run_stdio()
+
 
 if __name__ == "__main__":
     handle_cli()

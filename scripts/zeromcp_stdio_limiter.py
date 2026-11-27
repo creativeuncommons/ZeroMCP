@@ -15,7 +15,7 @@ Preserves all JSON-RPC 2.0 wire invariants:
 - Bounded ingestion: Inbound frames exceeding 10 MiB are rejected with -32700.
 
 Usage:
-    python3 zeromcp_stdio_limiter.py --rate 30 --burst 10 -- python3 zeromcp-py/zeromcp.py
+    python3 scripts/zeromcp_stdio_limiter.py --rate 30 --burst 10 -- python3 zeromcp-py/zeromcp.py
 """
 
 import sys
@@ -121,6 +121,21 @@ def stdout_reader(proc: subprocess.Popen, pending_q: queue.Queue, stdout_lock: t
             line = proc.stdout.readline()
             if not line:
                 break
+
+            # Inspect inbound frame BEFORE dequeuing pending work: server-initiated
+            # notifications/requests must pass through without corrupting batch merge correlation.
+            parsed_msg: Any = None
+            try:
+                parsed_msg = json.loads(line.decode("utf-8", errors="surrogatepass").strip())
+            except Exception:
+                parsed_msg = None
+
+            if isinstance(parsed_msg, dict) and isinstance(parsed_msg.get("method"), str):
+                with stdout_lock:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+                continue
+
             try:
                 task = pending_q.get_nowait()
             except queue.Empty:
@@ -182,42 +197,81 @@ def stdout_reader(proc: subprocess.Popen, pending_q: queue.Queue, stdout_lock: t
     except Exception:
         pass
 
+def _print_help():
+    print(
+        "Usage: python3 scripts/zeromcp_stdio_limiter.py [--rate R] [--burst B] -- <command...>\n\n"
+        "Options:\n"
+        "  --rate R      Refill rate in tools/call tokens per second (default: 10.0, finite >= 0)\n"
+        "  --burst B     Token bucket capacity (default: 20.0, finite >= 0)\n"
+        "  -h, --help    Show this help message and exit\n\n"
+        "Example:\n"
+        "  python3 scripts/zeromcp_stdio_limiter.py --rate 30 --burst 10 -- python3 zeromcp-py/zeromcp.py"
+    )
+
+
 def main():
     args = sys.argv[1:]
     rate = 10.0
     burst = 20.0
     child_cmd = []
 
+    def _parse_nonneg_finite(flag: str, raw_val: str) -> float:
+        try:
+            v = float(raw_val)
+        except ValueError:
+            sys.stderr.write(f"Error: Invalid {flag} value {raw_val!r}; expected finite number >= 0\n")
+            sys.exit(2)
+        if not math.isfinite(v) or v < 0.0:
+            sys.stderr.write(f"Error: {flag} must be a finite number >= 0 (got {raw_val!r})\n")
+            sys.exit(2)
+        return v
+
     i = 0
     while i < len(args):
-        if args[i] == "--rate" and i + 1 < len(args):
-            rate = float(args[i + 1])
+        if args[i] in ("-h", "--help"):
+            _print_help()
+            sys.exit(0)
+        if args[i] == "--rate":
+            if i + 1 >= len(args):
+                sys.stderr.write("Error: --rate requires a numeric value\n")
+                sys.exit(2)
+            rate = _parse_nonneg_finite("--rate", args[i + 1])
             i += 2
-        elif args[i] == "--burst" and i + 1 < len(args):
-            burst = float(args[i + 1])
+        elif args[i] == "--burst":
+            if i + 1 >= len(args):
+                sys.stderr.write("Error: --burst requires a numeric value\n")
+                sys.exit(2)
+            burst = _parse_nonneg_finite("--burst", args[i + 1])
             i += 2
         elif args[i] == "--":
             child_cmd = args[i + 1:]
             break
+        elif args[i].startswith("-"):
+            sys.stderr.write(f"Error: Unknown limiter option {args[i]!r}. Use --help or '--' before child command.\n")
+            sys.exit(2)
         else:
             child_cmd = args[i:]
             break
 
     if not child_cmd:
-        sys.stderr.write("Usage: python3 zeromcp_stdio_limiter.py [--rate R] [--burst B] -- <command...>\n")
-        sys.exit(1)
+        sys.stderr.write("Usage: python3 scripts/zeromcp_stdio_limiter.py [--rate R] [--burst B] -- <command...>\n")
+        sys.exit(2)
 
     limiter = TokenBucketLimiter(rate, burst)
     stdout_lock = threading.Lock()
     pending_q = queue.Queue()
 
-    proc = subprocess.Popen(
-        child_cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=sys.stderr,
-        bufsize=0
-    )
+    try:
+        proc = subprocess.Popen(
+            child_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            bufsize=0
+        )
+    except OSError as exc:
+        sys.stderr.write(f"Error launching child command {' '.join(child_cmd)!r}: {exc}\n")
+        sys.exit(127)
 
     t = threading.Thread(target=stdout_reader, args=(proc, pending_q, stdout_lock), daemon=True)
     t.start()

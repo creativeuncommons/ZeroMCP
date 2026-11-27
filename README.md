@@ -14,20 +14,20 @@ Official MCP SDKs bundle substantial runtime dependencies (Pydantic, AnyIO, Star
 
 **ZeroMCP strips out all middleware bloat**, implementing the pure wire protocol directly with:
 - **Zero Third-Party Packages**: Pure standard library or minimal native async primitives.
-- **Sub-Millisecond Execution**: 10 to 40 microsecond tool dispatch latency (~35,000–50,000 calls/sec).
+- **Sub-Millisecond Execution**: ~29 µs verified mean tool dispatch latency (~29,700 calls/sec on Darwin arm64 / Python 3.12.2).
 - **Strict Transport Isolation**: Standard output (`stdout`) reserved exclusively for JSON-RPC 2.0 framing; diagnostics routed strictly to `stderr`.
-- **Scoped Security & Delegation**: Sub-5 microsecond ephemeral capability tokens (`zeromcp_token.py`) with hierarchical multi-tenant scopes and negation (`["tools:*", "!tools:execute_shell"]`).
-- **Rigorous Verification**: 43 automated wire conformance checks, 7 FGAC security tests, and 24 supervisor regression tests asserting full spec compliance.
+- **Scoped Security & Delegation**: Sub-5 microsecond ephemeral capability tokens (`zeromcp_token.py`) with hierarchical multi-tenant scopes and negation (`['tools:*', '!tools:execute_shell']`).
+- **Rigorous Verification**: 43 automated wire conformance checks, FGAC security tests, CAS tests, and supervisor regression tests; external `tools/call` rate limiting is enforced via `scripts/zeromcp_stdio_limiter.py`.
 
-### Benchmark Comparison
+### Benchmark Comparison *(Measured Locally)*
 
-| Implementation | 3rd-Party Deps | Handshake Latency (Cold) | Per-Call Latency (Mean) | Throughput (Single-Core) | Baseline Memory (RSS) |
+| Implementation | 3rd-Party Deps | Handshake Latency (Cold) | Per-Call Latency (Mean) | Throughput (Single-Core) | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **ZeroMCP Python (`zeromcp.py`)** | **0** | **~26 ms** | **~24 µs** | **~36,000+ calls/sec** | **~14 MB** |
-| **ZeroMCP Rust Native (`zeromcp`)** | **0** *(runtime)* | **< 2 ms** | **< 6 µs** | **~120,000+ calls/sec** | **~4 MB** |
-| *Official Python SDK (`mcp` + Pydantic)* | *34+ packages* | *~140 ms* | *~450 µs* | *~2,200 calls/sec* | *~48 MB* |
+| **ZeroMCP Python (`zeromcp.py`)** | **0** | **52.5 ms** | **28.0 µs** | **30,279 calls/sec** | **22.8 MB** |
+| **ZeroMCP TypeScript (`zeromcp.ts`)** | **0** | **167.5 ms** | **23.1 µs** | **36,865 calls/sec** | **98.1 MB** |
+| **ZeroMCP Rust Native (`zeromcp`)** | **0** | **5.1 ms** | **17.5 µs** | **45,981 calls/sec** | **2.5 MB** |
 
-*(Run `python3 benchmarks/benchmark.py` to reproduce locally).*
+> *Measured locally via `python3 benchmarks/benchmark.py 1000` (Darwin arm64, Python 3.12.2, Node v24.22.3, Rust 1.100.0, isolated child Peak RSS via `os.wait4`, verifying `eval_math` outputs). Multi-language conformance (43/43 tests) is verified locally across Python, Node v24, Bun 1.4, Deno 2.9, Rust native, and WebAssembly WASI.*
 
 ---
 
@@ -85,7 +85,7 @@ python3 zeromcp-py/zeromcp.py --cas-gc 7
 
 ### 4. Token-Efficiency Primitives: CAS & Output Distiller
 Keep agent context windows lean without third-party sidecars:
-* **Content-Addressed Storage (CAS)**: Tool responses $\ge 4\text{KB}$ are automatically saved to local sharded storage (`~/.zeromcp/cas/` or local fallback). ZeroMCP returns a compact `cas://sha256/<hash>` token pointer + preview, reducing context consumption by up to 95%. Agents can inspect slices using built-in `cas_fetch` and `cas_search` tools.
+* **Content-Addressed Storage (CAS, opt-in via `ZEROMCP_CAS_ENABLED=1`)**: When enabled, tool responses $\ge 4\text{KB}$ are atomically saved to local sharded storage (`~/.zeromcp/cas/` or private temp fallback). ZeroMCP returns a compact `cas://sha256/<hash>` token pointer + preview without exposing local filesystem paths on the wire. Agents can inspect slices using `cas_fetch` and `cas_search`.
 * **Command Output Distiller**: Pre-filters verbose test runners (`pytest`, `cargo test`, `git status`) before feeding stdout to the model:
   ```bash
   python3 zeromcp-py/command_distiller.py --cmd "pytest" --telemetry
@@ -119,7 +119,7 @@ flowchart TD
     end
 
     subgraph S4["4. Tool Execution & Wire Protocol"]
-        ZMCP["🔌 <b>ZeroMCP</b> (This Package)<br/>• Raw JSON-RPC 2.0 Stdio/SSE Core<br/>• Content-Addressed Storage (CAS)<br/>• Scoped Capability Delegation"]
+        ZMCP["🔌 <b>ZeroMCP</b> (This Package)<br/>• Raw JSON-RPC 2.0 Stdio Core<br/>• Content-Addressed Storage (CAS)<br/>• Scoped Capability Delegation"]
     end
 
     subgraph S5["5. Universal Observability"]
@@ -148,7 +148,7 @@ flowchart TD
 | **[⚡ ZeroLoop](https://github.com/creativeuncommons/ZeroLoop)** | **Durable Orchestrator** | Event-sourced state machine with crash recovery & async human pauses. | Tasks resume after crashes in $<5\text{ms}$ without double-charging cards, re-sending emails, or burning duplicate tokens. |
 | **[🛡️ ZeroLeak](https://github.com/creativeuncommons/ZeroLeak)** | **Privacy Sentinel** | Sub-$50\text{µs}$ reversible PII & credential redaction with in-memory vaulted restitution. | Eliminates HIPAA/GDPR/SOC2 blockers; guarantees no real customer PII or raw API keys cross the network boundary to LLMs. |
 | **[🚪 HyperGate](https://github.com/creativeuncommons/HyperGate)** | **Inference Router & Tool Pruner** | Sub-millisecond BM25 inverted index tool pruner, System-1 classifier, and budget kill-switch. | Shrinks 500+ tool schemas down to relevant sets in $<1\text{ms}$ (saving $70\text{--}90\%$ context tokens) and hard-stops runaway agent spend. |
-| **[🔌 ZeroMCP](https://github.com/creativeuncommons/ZeroMCP)** | **Tool Protocol & CAS Engine** *(This Package)* | Zero-dependency Model Context Protocol (MCP) runtime (stdio/SSE) with CAS storage. | High-speed ($<25\text{µs}$) tool execution; automatically offloads megabyte tool outputs to CAS so the LLM context never blows up. |
+| **[🔌 ZeroMCP](https://github.com/creativeuncommons/ZeroMCP)** | **Tool Protocol & CAS Engine** *(This Package)* | Zero-dependency Model Context Protocol (MCP) stdio runtime with opt-in CAS storage. | ~29 µs mean dispatch; opt-in CAS offloads large tool outputs so LLM context stays lean. |
 | **[🌲 AgentTrace](https://github.com/creativeuncommons/AgentTrace)** | **Distributed Telemetry & Auditing** | W3C traceparent context propagation, GenAI semantic conventions, and native OTLP export. | Provides distributed end-to-end trace trees of every state change, redaction event, prompt token cost, and tool execution. |
 
 ---

@@ -3,7 +3,7 @@
 **Specification Alignment**: Model Context Protocol (MCP) `2024-11-05` / JSON-RPC `2.0`  
 **Current Release**: `1.0.0-rc1` (Release Candidate 1)  
 **Changelog**: See [`CHANGELOG.md`](CHANGELOG.md)  
-**Automated Release Workflow**: See [`.github/workflows/zeromcp_release.yml`](.github/workflows/release.yml)
+**Automated Release Workflow**: See [`.github/workflows/zeromcp_release.yml`](../../.github/workflows/zeromcp_release.yml)
 
 ### Specification Conformance Exceptions & Scope
 ZeroMCP implements the core JSON-RPC 2.0 wire protocol and MCP 2024-11-05 tool schemas with zero third-party dependencies. Full conformance with MCP normative requirements carries three documented implementation boundaries (detailed in §6):
@@ -33,7 +33,7 @@ ZeroMCP implements the core JSON-RPC 2.0 wire protocol and MCP 2024-11-05 tool s
 Zero `pip install` required. Requires standard Python 3.10+ (Python 3.12 verified in CI; Python 3.8–3.9 legacy best-effort, unverified):
 
 ```bash
-# When executing from repository clone (working directory: ):
+# When executing from repository clone (working directory: repository root):
 python3 zeromcp-py/zeromcp.py
 
 # When executing downloaded release script (working directory: download folder):
@@ -53,12 +53,12 @@ node --experimental-strip-types ./zeromcp.ts          # From release asset
 # Option B: Bun (hyper-fast execution)
 bun run zeromcp-ts/zeromcp.ts
 
-# Option C: Deno 2 (requires --allow-sys=osRelease for system_info and --allow-env for startup configuration)
+# Option C: Deno 2 (requires --allow-sys=osRelease for system_info and --allow-env for startup configuration; add ,ZEROMCP_AUTH_SECRET,ZEROMCP_STRICT_SCOPES,ZEROMCP_CLIENT_SCOPES,ZEROMCP_FILTER_UNAUTHORIZED_TOOLS if using capability-token or strict-scope env vars)
 deno run --allow-sys=osRelease --allow-env=ZEROMCP_NO_AUTO_START zeromcp-ts/zeromcp.ts
 ```
 
 > [!NOTE]
-> **Node.js Type Stripping & Runtime Verification Scope**: Node.js 22.7–22.17 requires `--experimental-strip-types` to execute `.ts` files directly. Default unflagged type-stripping is available starting in Node.js 22.18+ and 23.6+. (Node 22.7+ is required for the standalone release asset because it detects ES module syntax automatically without a `package.json`). Automated CI release conformance runs against Node.js v24; Bun 1.0+ and Deno 2 are unverified community compatibility targets based on standard ECMAScript APIs and should be validated within your local environment.
+> **Node.js Type Stripping & Runtime Verification Scope**: Node.js 22.7–22.17 requires `--experimental-strip-types` to execute `.ts` files directly. Default unflagged type-stripping is available starting in Node.js 22.18+ and 23.6+. (Node 22.7+ is required for the standalone release asset because it detects ES module syntax automatically without a `package.json`). Automated conformance (43/43 wire tests) has been verified across Node.js v24, Bun 1.4+, and Deno 2.9+.
 
 ---
 
@@ -88,7 +88,7 @@ cargo build --release
 ```
 
 #### Pre-Compiled Release Binaries & Checksum Verification
-Standalone native binaries and universal WebAssembly modules are built across all major platforms via GitHub Actions ([`.github/workflows/zeromcp_release.yml`](.github/workflows/release.yml)):
+Standalone native binaries and universal WebAssembly modules are built across all major platforms via GitHub Actions ([`.github/workflows/zeromcp_release.yml`](../../.github/workflows/zeromcp_release.yml)):
 * **macOS Apple Silicon**: `zeromcp-macos-arm64`
 * **macOS Intel**: `zeromcp-macos-x86_64`
 * **Linux x86_64**: `zeromcp-linux-x86_64` (statically linked musl binary)
@@ -345,7 +345,7 @@ Requires VS Code **1.99+** with GitHub Copilot Chat in **Agent Mode** (which int
 ---
 
 ### 3.4 Docker Container Execution
-The included `Dockerfile` packages the zero-dependency Python reference implementation. Note: `docker build` must be run from `` within a cloned repository (the Dockerfile is not packaged in standalone release archives; for reproducible deployments, `python:3.12-alpine` can be pinned to an immutable image digest `python:3.12-alpine@sha256:...`). Because ZeroMCP communicates via standard I/O pipes, containers **must** be launched interactively with `-i` to keep standard input open:
+The included `Dockerfile` packages the zero-dependency Python reference implementation. Note: `docker build` must be run from the cloned ZeroMCP repository root (the Dockerfile is not packaged in standalone release archives; for reproducible deployments, `python:3.12-alpine` can be pinned to an immutable image digest `python:3.12-alpine@sha256:...`). Because ZeroMCP communicates via standard I/O pipes, containers **must** be launched interactively with `-i` to keep standard input open:
 
 ```bash
 # Build the container image from the repository directory containing Dockerfile
@@ -461,7 +461,7 @@ To launch the WebAssembly module (`zeromcp.wasm`) from desktop AI agents (Claude
 ## 4. Built-in Tool Catalog & Specifications
 
 ### 4.1 Tool: `echo`
-Echoes back the input message string verbatim.
+Echoes back the input message string verbatim in default mode (`ZEROMCP_CAS_ENABLED=0`). *(When opt-in `ZEROMCP_CAS_ENABLED=1` is set and the echoed payload meets/exceeds `ZEROMCP_CAS_THRESHOLD`, `tools/call` returns a CAS offload summary with `cas_ref` and `cas_bytes`, retrievable via `cas_fetch`.)*
 * **Schema**:
   ```json
   {
@@ -611,7 +611,7 @@ All ZeroMCP implementations enforce the MCP `2024-11-05` lifecycle over newline-
 ```json
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
 ```
-**Server Response**:
+**Server Response** *(default CAS-disabled profile; setting `ZEROMCP_CAS_ENABLED=1` adds `cas_fetch`, `cas_search`, and `cas_stats` when `zeromcp_cas.py` is co-located alongside `zeromcp.py` in `zeromcp-py/` — not in the standalone single-file `dist/zeromcp.py` asset or minimal `Dockerfile` image unless `zeromcp_cas.py` is bundled; always discover tools dynamically before calling retrieval tools)*:
 ```json
 {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Echoes back the input message","inputSchema":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}},{"name":"eval_math","description":"Safely evaluates IEEE-754 double precision arithmetic (+, -, *, /, %, **)","inputSchema":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}},{"name":"system_info","description":"Returns host platform, architecture, and runtime telemetry","inputSchema":{"type":"object","properties":{}}}]}}
 ```
@@ -643,7 +643,7 @@ The Model Context Protocol `2024-11-05` Tools Security specification specifies f
 | **Input Validation** | **MUST** | **Conformant** | Strict input validation across all variants. Parameter types, missing required arguments, non-object arguments, prototype pollution (`toString`), and arithmetic grammar/lengths ($\le 1,024$ chars) are validated before dispatch. |
 | **Access Controls** | **MUST** | **Unverified / Delegated to Host** | Server binaries execute under ambient OS permissions of the launching process with zero outbound network calls and read-only system telemetry. Operating system sandboxing, capability restrictions, and file access controls are unverified and delegated to host process managers (e.g. Docker, Wasmtime, systemd). |
 | **Tool Rate Limiting** | **MUST** | **Documented Exception (Addressed via supervisor)** | Standalone binaries intentionally omit embedded rate limiting as an architectural choice to maintain lean, zero-third-party-dependency single-file implementations (strictly $<200$ LOC in Python reference). External stream supervisor (`zeromcp_stdio_limiter.py`) enforces strict token-bucket rate limiting on `tools/call`. |
-| **Output Sanitization** | **MUST** | **Scoped Implementation (Verbatim text passthrough)** | All tool errors and runtime exceptions return standardized, user-safe error strings (`Error: Division by zero`) without leaking raw interpreter stack traces. Tool return values (such as `echo`) pass caller text through verbatim without semantic sanitization. |
+| **Output Sanitization** | **MUST** | **Scoped Implementation (Safe wire errors; verbatim text passthrough)** | Built-in arithmetic/validation errors emit standardized, user-safe messages (`Error: Division by zero`), while unexpected custom tool exceptions are logged to `stderr` and map to generic `"Error: Tool execution failed"` on the wire. Tool return values (such as `echo`) pass caller text through verbatim without semantic sanitization. |
 
 1. **Process Privilege Boundary**: ZeroMCP binaries execute under the ambient operating system permissions of the calling process. AST and schema validation protect against arbitrary code execution, but do not replace OS containerization.
 2. **Network Isolation**: All ZeroMCP servers communicate exclusively through standard I/O pipes. Built-in tools make **zero outbound network requests**.
@@ -748,18 +748,17 @@ python3 tests/test_stdio_limiter.py
 
 In long-running agent workflows, bloated tool responses and raw terminal logs rapidly exhaust LLM context windows, inflate latency, and drive up API costs. ZeroMCP provides two pure-standard-library primitives to keep agent contexts ultra-compact.
 
-### 9.1 Content-Addressed Storage (CAS) Payload Offloading
+### 9.1 Content-Addressed Storage (CAS) Payload Offloading *(Opt-In)*
 
-When an MCP tool produces a large response (default $\ge 4,096$ bytes, e.g. multi-megabyte log files, large AST dumps, or extensive tabular queries), ZeroMCP's CAS engine (`zeromcp_cas.py`):
-1. Computes the deterministic SHA-256 hex digest of the raw content.
-2. Atomically persists the raw payload into a sharded local storage directory (`~/.zeromcp/cas/<digest[:2]>/<digest>.txt`, with automatic sandboxed fallbacks to `./.zeromcp_cas` or `/tmp/zeromcp_cas`).
-3. Returns a compact structural token pointer and preview summary to the agent context instead of dumping megabytes of text:
+When `ZEROMCP_CAS_ENABLED=1` and an MCP tool produces a large response (default $\ge 4,096$ bytes, e.g. multi-megabyte log files, large AST dumps, or extensive tabular queries), ZeroMCP's CAS engine (`zeromcp_cas.py`):
+1. Computes the deterministic SHA-256 hex digest of the raw content (domain-separated by verified `tenant_id` when authenticated).
+2. Atomically persists the raw payload into a sharded local storage directory (`~/.zeromcp/cas/<digest[:2]>/<digest>.txt`, with automatic fallbacks to `./.zeromcp_cas` or a private `tempfile.mkdtemp(prefix="zeromcp_cas_")` directory).
+3. Returns a compact structural token pointer and preview summary to the agent context without disclosing local filesystem paths:
 
 ```
 [ZeroMCP-CAS: Payload Offloaded to Content-Addressed Store]
 • Reference: cas://sha256/9dffc3a69188b06069ee27335bcdae7a870cccb48115ab0b56fe7d18c59a3236
 • Size: 7,443 bytes (~1,860 tokens saved)
-• Local Path: ~/.zeromcp_cas/9d/9dffc3a69188b06069ee27335bcdae7a870cccb48115ab0b56fe7d18c59a3236.txt
 • Preview (Head):
   TOP_SECRET_LINE_1
   Payload content line data 1234567890...
@@ -771,26 +770,26 @@ When an MCP tool produces a large response (default $\ge 4,096$ bytes, e.g. mult
    - Tool 'cas_search': params {'hash': '9dffc3a6...', 'query': 'keyword'}
 ```
 
-#### Built-in CAS Retrieval Tools
+#### Built-in CAS Retrieval Tools *(Registered when `ZEROMCP_CAS_ENABLED=1`)*
 ZeroMCP exposes three zero-dependency tools for surgical inspection:
-* **`cas_fetch`**: Retrieves a bounded slice of an offloaded payload by hash.
+* **`cas_fetch`**: Retrieves a bounded byte or line slice of an offloaded payload by hash (enforcing tenant and scope ACLs).
   * Parameters: `hash` (string, required), `offset` (integer, default `0`), `limit` (integer, default `4096`), `mode` (`"bytes"` or `"lines"`).
-* **`cas_search`**: Searches inside an offloaded payload using substring or regex matching, returning line numbers and surrounding context without loading the entire file into the model's context.
+* **`cas_search`**: Streams an offloaded payload for matching lines with sliding-window context without loading unbounded files into RAM (enforcing tenant and scope ACLs).
   * Parameters: `hash` (string, required), `query` (string, required), `max_matches` (integer, default `10`), `context_lines` (integer, default `2`).
-* **`cas_stats`**: Reports total stored blobs, aggregate byte size, and storage path.
+* **`cas_stats`**: Reports blob counts, byte totals, enabled flag, and threshold over the wire (local `storage_dir` is shown only via CLI `--cas-stats`).
 
 #### Operator CLI Commands
 Inspect and manage the local CAS store directly from the terminal:
 ```bash
-# View storage metrics and blob count
+# View storage metrics, blob count, and local storage_dir path
 python3 zeromcp-py/zeromcp.py --cas-stats
 
-# Prune blobs older than N days (default: 7)
+# Prune CAS shard blobs older than N days (default: 7)
 python3 zeromcp-py/zeromcp.py --cas-gc 7
 ```
 
 #### Configuration Environment Variables
-* `ZEROMCP_CAS_ENABLED`: `1` (enabled by default) or `0` (disabled).
+* `ZEROMCP_CAS_ENABLED`: `0` (disabled by default — opt-in) or `1` (enabled).
 * `ZEROMCP_CAS_THRESHOLD`: Threshold in bytes before offloading triggers (default: `4096`).
 * `ZEROMCP_CAS_DIR`: Custom directory path for CAS blobs (default: `~/.zeromcp/cas`).
 
@@ -853,7 +852,7 @@ Parent gateways (HyperGate) can mint short-lived HMAC-SHA256 capability tokens f
 # Mint a 5-minute capability token for a subagent
 python3 zeromcp-py/zeromcp_token.py --mint \
   --secret "my-cluster-shared-secret" \
-  --scopes "tools:*,!tools:execute_shell" \
+  --scopes 'tools:*,!tools:execute_shell' \
   --sub "subagent-finance-01" \
   --ttl 300
 

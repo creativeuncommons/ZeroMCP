@@ -7,7 +7,7 @@
 ---
 
 ## 1. Mission Statement & Core Philosophy
-ZeroMCP is an ultra-lean, zero-third-party-dependency, production-grade family of Model Context Protocol (MCP) server implementations built directly on the raw JSON-RPC 2.0 specification over standard I/O (`stdio`) and Server-Sent Events (`SSE`).
+ZeroMCP is an ultra-lean, zero-third-party-dependency, production-grade family of Model Context Protocol (MCP) server implementations built directly on the raw JSON-RPC 2.0 specification over standard I/O (`stdio`).
 
 ### Design Principles:
 1. **Zero External Runtime Bloat**: Eliminate heavy frameworks (Pydantic, AnyIO, Starlette, websockets) that introduce supply-chain vulnerabilities, binary size inflation, and deployment friction.
@@ -71,12 +71,13 @@ Client                                                  ZeroMCP Server
         "tools": { "listChanged": false }
       },
       "serverInfo": {
-        "name": "zeromcp",
-        "version": "0.1.0"
+        "name": "zeromcp-py",
+        "version": "1.0.0-rc1"
       }
     }
   }
   ```
+  *(Note: `serverInfo.name` identifies the active implementation variant: `zeromcp-py`, `zeromcp-ts`, or `zeromcp-rs`.)*
 * **`notifications/initialized` Notification**:
   ```json
   {
@@ -170,7 +171,7 @@ Client                                                  ZeroMCP Server
     }
   }
   ```
-* **`tools/call` Error Response (Tool-level failure)**:
+* **`tools/call` Error Response (Tool-level failure, e.g., `eval_math` `"10 / 0"`)**:
   ```json
   {
     "jsonrpc": "2.0",
@@ -179,7 +180,7 @@ Client                                                  ZeroMCP Server
       "content": [
         {
           "type": "text",
-          "text": "Division by zero"
+          "text": "Error: Division by zero"
         }
       ],
       "isError": true
@@ -187,8 +188,8 @@ Client                                                  ZeroMCP Server
   }
   ```
 
-### 2.5 Content-Addressed Storage (CAS) Protocol Extension
-When tool responses meet or exceed the storage threshold (default: $4,096$ bytes), compliant servers MAY offload the raw content payload to a Content-Addressed Store, returning a standard pointer envelope:
+### 2.5 Content-Addressed Storage (CAS) Protocol Extension (Opt-In)
+When `ZEROMCP_CAS_ENABLED=1` and tool responses meet or exceed the storage threshold (default: $4,096$ bytes), compliant servers MAY offload the raw content payload to a Content-Addressed Store, returning a standard pointer envelope without leaking host filesystem paths:
 * **Response Envelope**:
   ```json
   {
@@ -207,11 +208,11 @@ When tool responses meet or exceed the storage threshold (default: $4,096$ bytes
     }
   }
   ```
-* **Storage Path Determinism**: Blobs are addressed by the lowercase hexadecimal SHA-256 digest of their UTF-8 bytes and persisted atomically at `<cas_dir>/<hash[:2]>/<hash>.txt`.
-* **Standard Retrieval Tools**:
-  * `cas_fetch`: Retrieves bounded byte or line slices (`hash`, `offset`, `limit`, `mode`).
-  * `cas_search`: Evaluates regex or substring queries over offloaded blobs with contextual line windows (`hash`, `query`, `max_matches`, `context_lines`).
-  * `cas_stats`: Reports telemetry metrics on active CAS cache utilization.
+* **Storage Path Determinism**: Blobs are addressed by SHA-256 (domain-separated per verified `tenant_id` when authenticated) and persisted atomically at `<cas_dir>/<hash[:2]>/<hash>.txt`.
+* **Standard Retrieval Tools** *(registered when CAS is enabled)*:
+  * `cas_fetch`: Retrieves bounded byte or line slices (`hash`, `offset`, `limit`, `mode`), enforcing tenant and scope ACL metadata.
+  * `cas_search`: Evaluates substring/regex queries over offloaded blobs with bounded sliding-window context (`hash`, `query`, `max_matches`, `context_lines`), enforcing ACL metadata.
+  * `cas_stats`: Reports active CAS metrics over the wire (`enabled`, `threshold_bytes`, `total_blobs`, `total_bytes`; host directory paths are shown only via local CLI `--cas-stats`).
 
 ---
 
@@ -230,15 +231,15 @@ When tool responses meet or exceed the storage threshold (default: $4,096$ bytes
 ## 4. Multi-Language Implementation Invariants
 
 ### 4.1 Python (`zeromcp-py`)
-* Standard library only: `sys`, `os`, `json`, `ast`, `math`, `operator`, `platform`, `typing`, `hashlib`.
+* Standard library only: `sys`, `os`, `re`, `json`, `ast`, `math`, `time`, `operator`, `platform`, `typing`, `hashlib`.
 * Safe math evaluation: AST-based token and binary operator whitelist (strictly no `eval()` on raw strings).
-* Token efficiency: Built-in Content-Addressed Storage (`zeromcp_cas.py`) and developer ergonomics suite.
+* Token efficiency: Opt-in Content-Addressed Storage (`zeromcp_cas.py`) and developer ergonomics suite.
 * File name: `zeromcp.py`.
 
 ### 4.2 Rust (`zeromcp-rs`)
 * Minimal crate footprint: `tokio` (async stdio), `serde`, `serde_json`.
 * Zero allocation where possible; streaming line-by-line reader.
-* Output: single statically linked binary (`zeromcp-rs`).
+* Output: Cargo binary `zeromcp` (`zeromcp.exe` on Windows; statically linked on Linux `musl` targets, dynamic MSVC CRT on default Windows builds). When `ZEROMCP_AUTH_SECRET` is set, `zeromcp-rs` fails closed on `initialize` (delegating HS256 capability token verification to `zeromcp-py` / `zeromcp-ts`).
 
 ### 4.3 TypeScript (`zeromcp-ts`)
 * Zero `node_modules` dependency: uses native Node.js / Bun `readline` and `process.stdin`/`process.stdout`.
@@ -293,6 +294,6 @@ To enable parent orchestrators (e.g., HyperGate) to delegate bounded capabilitie
 ### 6.3 Handshake Authentication Lifecycle
 1. **Server Configuration**: When `ZEROMCP_AUTH_SECRET` is configured in the environment, ZeroMCP enforces mandatory token authentication during `initialize`.
 2. **Token Ingestion**: The token may be supplied via `params.token`, `clientInfo.token`, `params._meta.token`, or `authorization: Bearer <token>`.
-3. **Fail-Closed Gate**: If the token is missing, invalid, or expired, the server terminates the handshake immediately with JSON-RPC error `-32602` (`Authentication required / Authentication failed`).
-4. **Session Scoping**: Upon successful verification, the token's granted scopes are pinned to `STATE["client_scopes"]`. Subsequent requests within the session are bounded by these claims.
+3. **Fail-Closed Gate**: Capability tokens MUST include a finite numeric `exp` claim. If the token is missing, malformed, has an invalid signature, or `now >= exp`, the server terminates the handshake immediately with `-32602` (`Authentication required / Authentication failed`).
+4. **Session Scoping & Strict Mode**: Upon successful verification, the token's granted scopes are pinned to `STATE["client_scopes"]` and expiration is re-verified on subsequent `tools/list` / `tools/call` frames. Under `ZEROMCP_AUTH_SECRET` or `ZEROMCP_STRICT_SCOPES=1`, empty grant lists fail closed (`-32602 Forbidden`) and unscoped tools require an explicit positive `tools:<name>` grant.
 5. **Tool Discovery Filtering**: When `filter_unauthorized: true` is passed to `tools/list` (or `ZEROMCP_FILTER_UNAUTHORIZED_TOOLS=1`), unauthorized tools are hidden from the discovery manifest.

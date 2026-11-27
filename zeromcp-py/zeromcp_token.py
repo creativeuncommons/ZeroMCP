@@ -16,6 +16,7 @@ Features:
 import sys
 import os
 import time
+import math
 import json
 import hmac
 import hashlib
@@ -200,22 +201,23 @@ def verify_token(
     if header.get("alg") != "HS256":
         raise TokenSignatureError(f"Unsupported algorithm '{header.get('alg')}'; expected 'HS256'")
 
-    # 3. Expiration Check (Fail-closed)
-    now = int(time.time())
+    # 3. Expiration Check (Fail-closed: exp required, finite, and strictly > now + leeway)
+    now = time.time()
     exp = payload.get("exp")
-    if exp is not None:
-        if not isinstance(exp, (int, float)):
-            raise TokenMalformedError("Claim 'exp' must be a numeric timestamp")
-        if now > (exp + leeway_seconds):
-            raise TokenExpiredError(f"Token expired at {exp} (current time: {now})")
+    if exp is None:
+        raise TokenMalformedError("Missing required 'exp' claim")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(float(exp)):
+        raise TokenMalformedError("Claim 'exp' must be a finite numeric timestamp")
+    if now >= (float(exp) + float(leeway_seconds)):
+        raise TokenExpiredError(f"Token expired at {exp} (current time: {int(now)})")
 
     # 4. Issued At Check (Future clock skew protection)
     iat = payload.get("iat")
     if iat is not None:
-        if not isinstance(iat, (int, float)):
-            raise TokenMalformedError("Claim 'iat' must be a numeric timestamp")
-        if iat > (now + leeway_seconds):
-            raise TokenMalformedError(f"Token issued in future at {iat} (current time: {now})")
+        if isinstance(iat, bool) or not isinstance(iat, (int, float)) or not math.isfinite(float(iat)):
+            raise TokenMalformedError("Claim 'iat' must be a finite numeric timestamp")
+        if float(iat) > (now + float(leeway_seconds)):
+            raise TokenMalformedError(f"Token issued in future at {iat} (current time: {int(now)})")
 
     # 5. Audience Check
     if expected_aud is not None:

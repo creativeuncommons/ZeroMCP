@@ -8,7 +8,6 @@
  * or with Bun (`bun run zeromcp.ts`), or tsx (`npx tsx zeromcp.ts`).
  */
 
-import * as readline from "node:readline";
 import * as os from "node:os";
 import process from "node:process";
 import * as crypto from "node:crypto";
@@ -21,10 +20,13 @@ const INTERNAL_ERR = -32603;
 
 const MAX_FRAME_SIZE = 10 * 1024 * 1024; // 10 MiB frame limit
 const MAX_BATCH = 100;
+const MAX_SAFE_INT_BIG = 9007199254740991n;
+
 interface ServerState {
   phase: string;
   clientScopes?: string[];
   tokenClaims?: Record<string, any>;
+  tokenVerified?: boolean;
 }
 const STATE: ServerState = { phase: "UNINITIALIZED" }; // UNINITIALIZED -> NEGOTIATED -> INITIALIZED
 
@@ -33,14 +35,14 @@ interface ToolDefinition {
   inputSchema: Record<string, any>;
   handler: (args: Record<string, any>) => string;
   requiredScopes?: string[];
+  builtin?: boolean;
 }
 
-// Character-safe string truncation (handles Unicode code points)
 function truncateStr(s: any, maxChars: number): string {
   return Array.from(String(s)).slice(0, maxChars).join("");
 }
 
-// Safe math tokenizer and recursive-descent parser (zero eval, pure ECMAScript)
+// Safe math tokenizer and recursive-descent parser (zero eval, exponent binds tighter than unary)
 function safeEvalMath(expr: string): string {
   if (typeof expr !== "string" || Array.from(expr).length > 1024) throw new Error("Invalid expression");
   const tokens = expr.match(/\d+(\.\d+)?|\*\*|[+\-*/%^()]|\S/g) || [];
@@ -58,17 +60,9 @@ function safeEvalMath(expr: string): string {
     return token;
   }
 
-  function parseFactor(): number {
+  function parsePrimary(): number {
     const token = peek();
     if (!token) throw new Error("Unexpected end of expression");
-    if (token === "+") {
-      consume();
-      return parseFactor();
-    }
-    if (token === "-") {
-      consume();
-      return -parseFactor();
-    }
     if (token === "(") {
       consume("(");
       const val = parseExpr();
@@ -83,20 +77,33 @@ function safeEvalMath(expr: string): string {
   }
 
   function parseExponent(): number {
-    let left = parseFactor();
+    let left = parsePrimary();
     while (peek() === "^" || peek() === "**") {
       consume();
-      const right = parseExponent();
+      const right = parseUnary();
       left = Math.pow(left, right);
     }
     return left;
   }
 
+  function parseUnary(): number {
+    const token = peek();
+    if (token === "+") {
+      consume();
+      return parseUnary();
+    }
+    if (token === "-") {
+      consume();
+      return -parseUnary();
+    }
+    return parseExponent();
+  }
+
   function parseTerm(): number {
-    let left = parseExponent();
+    let left = parseUnary();
     while (peek() === "*" || peek() === "/" || peek() === "%") {
       const op = consume();
-      const right = parseExponent();
+      const right = parseUnary();
       if (op === "*") left *= right;
       else if (op === "/") {
         if (right === 0) throw new Error("Division by zero");
@@ -140,7 +147,8 @@ const TOOLS: Record<string, ToolDefinition> = {
       properties: { message: { type: "string" } },
       required: ["message"]
     },
-    handler: (args) => String(args.message)
+    handler: (args) => String(args.message),
+    builtin: true
   },
   eval_math: {
     description: "Safely evaluates IEEE-754 double precision arithmetic (+, -, *, /, %, **)",
@@ -149,7 +157,8 @@ const TOOLS: Record<string, ToolDefinition> = {
       properties: { expression: { type: "string" } },
       required: ["expression"]
     },
-    handler: (args) => safeEvalMath(args.expression)
+    handler: (args) => safeEvalMath(args.expression),
+    builtin: true
   },
   system_info: {
     description: "Returns host platform, architecture, and runtime telemetry",
@@ -169,7 +178,8 @@ const TOOLS: Record<string, ToolDefinition> = {
         arch: os.arch(),
         runtime
       });
-    }
+    },
+    builtin: true
   }
 };
 
@@ -200,8 +210,23 @@ function validateSchema(toolName: string, args: any): string | null {
   }
   const properties = spec.properties || {};
   for (const [prop, schema] of Object.entries(properties)) {
-    if (prop in args && (schema as any).type === "string" && typeof args[prop] !== "string") {
+    if (!(prop in args) || !schema || typeof schema !== "object") continue;
+    const expected = (schema as any).type;
+    const val = args[prop];
+    if (expected === "string" && typeof val !== "string") {
       return `Property '${prop}' must be a string`;
+    } else if (expected === "integer" && (typeof val !== "number" || !Number.isInteger(val))) {
+      return `Property '${prop}' must be an integer`;
+    } else if (expected === "number" && (typeof val !== "number" || !Number.isFinite(val))) {
+      return `Property '${prop}' must be a finite number`;
+    } else if (expected === "boolean" && typeof val !== "boolean") {
+      return `Property '${prop}' must be a boolean`;
+    } else if (expected === "array" && !Array.isArray(val)) {
+      return `Property '${prop}' must be an array`;
+    } else if (expected === "object" && (typeof val !== "object" || val === null || Array.isArray(val))) {
+      return `Property '${prop}' must be an object`;
+    } else if (expected === "null" && val !== null) {
+      return `Property '${prop}' must be null`;
     }
   }
   return null;
@@ -232,9 +257,29 @@ function scopeMatches(grantSegs: string[], reqSegs: string[]): boolean {
   return true;
 }
 
+function safeGetEnv(name: string): string | undefined {
+  try {
+    const denoObj = (globalThis as any).Deno;
+    if (denoObj && typeof denoObj.permissions?.querySync === "function") {
+      const status = denoObj.permissions.querySync({ name: "env", variable: name });
+      if (status?.state !== "granted") {
+        return undefined;
+      }
+    }
+    return typeof process !== "undefined" && process.env ? process.env[name] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isAuthOrStrictMode(): boolean {
+  return Boolean(safeGetEnv("ZEROMCP_AUTH_SECRET")) || safeGetEnv("ZEROMCP_STRICT_SCOPES") === "1";
+}
+
 function checkScopeAuthorized(requiredScopes: string[], grantedScopes: string[], toolName?: string): boolean {
+  const authOrStrict = isAuthOrStrictMode();
   if (!grantedScopes || grantedScopes.length === 0) {
-    return (!requiredScopes || requiredScopes.length === 0);
+    return (!requiredScopes || requiredScopes.length === 0) && !authOrStrict;
   }
 
   const parsedPos: string[][] = [];
@@ -250,14 +295,20 @@ function checkScopeAuthorized(requiredScopes: string[], grantedScopes: string[],
     }
   }
 
-  const effectiveReqs = requiredScopes ? [...requiredScopes] : [];
-  if (effectiveReqs.length === 0 && toolName) {
+  if (toolName) {
     const toolScopeSegs = parseScopeSegments(`tools:${toolName}`);
     for (const neg of parsedNeg) {
       if (scopeMatches(neg, toolScopeSegs)) return false;
     }
-    return true;
-  } else if (effectiveReqs.length === 0) {
+  }
+
+  const effectiveReqs = requiredScopes ? [...requiredScopes] : [];
+  if (effectiveReqs.length === 0) {
+    if (authOrStrict) {
+      if (parsedPos.length === 0) return false;
+      const toolScopeSegs = parseScopeSegments(toolName ? `tools:${toolName}` : "tools:*");
+      return parsedPos.some(pos => scopeMatches(pos, toolScopeSegs));
+    }
     return true;
   }
 
@@ -281,9 +332,36 @@ function checkScopeAuthorized(requiredScopes: string[], grantedScopes: string[],
   return true;
 }
 
+function checkSessionTokenActive(): string | null {
+  const hasSecret = Boolean(safeGetEnv("ZEROMCP_AUTH_SECRET"));
+  if (STATE.tokenVerified && STATE.tokenClaims) {
+    const exp = STATE.tokenClaims.exp;
+    if (typeof exp !== "number" || !Number.isFinite(exp)) {
+      STATE.tokenVerified = false;
+      STATE.clientScopes = [];
+      return "Authentication failed: malformed session expiration claim";
+    }
+    const now = Date.now() / 1000;
+    if (now >= exp) {
+      STATE.tokenVerified = false;
+      STATE.clientScopes = [];
+      return `Authentication failed: capability token expired at ${exp}`;
+    }
+    return null;
+  }
+  if (hasSecret) {
+    return "Authentication required: verified capability token expired or missing";
+  }
+  return null;
+}
+
 function getClientScopes(params: any): string[] {
-  if (STATE.clientScopes && STATE.tokenClaims) {
+  const strict = isAuthOrStrictMode();
+  if (STATE.tokenVerified && STATE.clientScopes) {
     return STATE.clientScopes;
+  }
+  if (strict) {
+    return [];
   }
   if (params && typeof params === "object") {
     if (Array.isArray(params._meta?.scopes)) {
@@ -296,7 +374,7 @@ function getClientScopes(params: any): string[] {
   if (STATE.clientScopes) {
     return STATE.clientScopes;
   }
-  const envScopes = process.env.ZEROMCP_CLIENT_SCOPES;
+  const envScopes = safeGetEnv("ZEROMCP_CLIENT_SCOPES");
   if (envScopes) {
     return envScopes.split(",").map(s => s.trim()).filter(s => s.length > 0);
   }
@@ -309,15 +387,111 @@ function verifyCapabilityToken(token: string, secret: string): Record<string, an
   const [hB64, pB64, sigB64] = parts;
   const signingInput = `${hB64}.${pB64}`;
   const expectedSig = crypto.createHmac("sha256", secret).update(signingInput).digest("base64url");
-  if (!crypto.timingSafeEqual(Buffer.from(sigB64), Buffer.from(expectedSig))) {
+  const actualBuf = Buffer.from(sigB64);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
     throw new Error("Cryptographic signature mismatch");
   }
+  const header = JSON.parse(Buffer.from(hB64, "base64url").toString("utf-8"));
+  if (!header || header.alg !== "HS256") {
+    throw new Error(`Unsupported algorithm '${header?.alg}'; expected 'HS256'`);
+  }
   const payload = JSON.parse(Buffer.from(pB64, "base64url").toString("utf-8"));
-  const now = Math.floor(Date.now() / 1000);
-  if (typeof payload.exp === "number" && now > payload.exp) {
+  const now = Date.now() / 1000;
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+    throw new Error("Missing or non-finite required 'exp' claim");
+  }
+  if (now >= payload.exp) {
     throw new Error(`Token expired at ${payload.exp}`);
   }
+  if (payload.iat !== undefined) {
+    if (typeof payload.iat !== "number" || !Number.isFinite(payload.iat) || payload.iat > now) {
+      throw new Error(`Invalid or future 'iat' claim: ${payload.iat}`);
+    }
+  }
   return payload;
+}
+
+const UNSAFE_NUMERIC_ID_SENTINEL = Object.freeze({ __unsafe_numeric_id__: true });
+
+/**
+ * Inspects exact top-level (or top-level batch element) JSON `"id"` raw numeric tokens
+ * after grammar validation, marking floats (`1.0`, `1.0000000000000001`), exponents (`1e2`),
+ * and out-of-safe-integer literals as invalid without modifying nested tool arguments.
+ */
+function findInvalidTopLevelNumericIds(rawJson: string): Set<number> {
+  const badSlots = new Set<number>();
+  const stack: string[] = [];
+  const n = rawJson.length;
+  let i = 0;
+  let batchElemIdx = 0;
+
+  while (i < n) {
+    const ch = rawJson[i];
+    if (ch === '"') {
+      const start = i;
+      i++;
+      while (i < n) {
+        const c2 = rawJson[i];
+        if (c2 === "\\") {
+          i += 2;
+        } else if (c2 === '"') {
+          i++;
+          break;
+        } else {
+          i++;
+        }
+      }
+      const inTopObject =
+        (stack.length === 1 && stack[0] === "{") ||
+        (stack.length === 2 && stack[0] === "[" && stack[1] === "{");
+      if (inTopObject) {
+        let k = i;
+        while (k < n && /\s/.test(rawJson[k])) k++;
+        if (k < n && rawJson[k] === ":") {
+          let keyName = "";
+          try {
+            keyName = JSON.parse(rawJson.slice(start, i));
+          } catch {
+            keyName = "";
+          }
+          if (keyName === "id") {
+            k++;
+            while (k < n && /\s/.test(rawJson[k])) k++;
+            if (k < n && (rawJson[k] === "-" || (rawJson[k] >= "0" && rawJson[k] <= "9"))) {
+              let endTok = k;
+              while (endTok < n && !/[\s,}\]]/.test(rawJson[endTok])) endTok++;
+              const rawTok = rawJson.slice(k, endTok);
+              const slot = stack[0] === "[" ? batchElemIdx : 0;
+              if (rawTok === "-0" || !/^-?(?:0|[1-9]\d*)$/.test(rawTok)) {
+                badSlots.add(slot);
+              } else {
+                try {
+                  const big = BigInt(rawTok);
+                  if (big > MAX_SAFE_INT_BIG || big < -MAX_SAFE_INT_BIG) {
+                    badSlots.add(slot);
+                  }
+                } catch {
+                  badSlots.add(slot);
+                }
+              }
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (ch === "{" || ch === "[") {
+      stack.push(ch);
+    } else if (ch === "}" || ch === "]") {
+      stack.pop();
+    } else if (ch === "," && stack.length === 1 && stack[0] === "[") {
+      batchElemIdx++;
+    }
+    i++;
+  }
+  return badSlots;
 }
 
 function handleSingleRequest(msg: any): Record<string, any> | null {
@@ -333,8 +507,13 @@ function handleSingleRequest(msg: any): Record<string, any> | null {
   const hasId = "id" in msg;
   const reqId = msg.id;
 
-  if (hasId && (typeof reqId === "boolean" || reqId === null || (typeof reqId !== "string" && (typeof reqId !== "number" || !Number.isInteger(reqId))))) {
-    return makeResp(null, undefined, { code: INVALID_REQ, message: "Invalid id: must be non-null string or integer" });
+  if (
+    hasId &&
+    (typeof reqId === "boolean" ||
+      reqId === null ||
+      (typeof reqId !== "string" && (typeof reqId !== "number" || !Number.isSafeInteger(reqId))))
+  ) {
+    return makeResp(null, undefined, { code: INVALID_REQ, message: "Invalid id: must be non-null string or safe integer" });
   }
 
   if (msg.jsonrpc !== "2.0") {
@@ -350,7 +529,6 @@ function handleSingleRequest(msg: any): Record<string, any> | null {
     return makeResp(reqId ?? null, undefined, { code: INVALID_REQ, message: "params must be an object or array" });
   }
 
-  // Notifications early exit: valid notifications NEVER receive a response
   if (!hasId) {
     if (method === "notifications/initialized" && STATE.phase === "NEGOTIATED") {
       STATE.phase = "INITIALIZED";
@@ -376,7 +554,7 @@ function handleSingleRequest(msg: any): Record<string, any> | null {
         return makeResp(reqId, undefined, { code: INVALID_PARAMS, message: "clientInfo requires string name and version" });
       }
 
-      const authSecret = process.env.ZEROMCP_AUTH_SECRET;
+      const authSecret = safeGetEnv("ZEROMCP_AUTH_SECRET");
       let rawToken = params.token || clientInfo.token || (params._meta && params._meta.token);
       if (!rawToken && typeof params.authorization === "string") {
         const authStr = params.authorization.trim();
@@ -390,9 +568,8 @@ function handleSingleRequest(msg: any): Record<string, any> | null {
         try {
           const claims = verifyCapabilityToken(rawToken, authSecret);
           STATE.tokenClaims = claims;
-          if (Array.isArray(claims.scopes)) {
-            STATE.clientScopes = claims.scopes.map(String);
-          }
+          STATE.tokenVerified = true;
+          STATE.clientScopes = Array.isArray(claims.scopes) ? claims.scopes.map(String) : [];
         } catch (e: any) {
           return makeResp(reqId, undefined, { code: INVALID_PARAMS, message: `Authentication failed: ${e.message}` });
         }
@@ -402,14 +579,15 @@ function handleSingleRequest(msg: any): Record<string, any> | null {
           if (parts.length === 3) {
             const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf-8"));
             STATE.tokenClaims = claims;
-            if (Array.isArray(claims.scopes)) {
+            STATE.tokenVerified = false;
+            if (Array.isArray(claims.scopes) && safeGetEnv("ZEROMCP_STRICT_SCOPES") !== "1") {
               STATE.clientScopes = claims.scopes.map(String);
             }
           }
         } catch {}
-      } else if (Array.isArray(clientInfo.scopes)) {
+      } else if (Array.isArray(clientInfo.scopes) && safeGetEnv("ZEROMCP_STRICT_SCOPES") !== "1") {
         STATE.clientScopes = clientInfo.scopes.map(String);
-      } else if (Array.isArray(params._meta && params._meta.scopes)) {
+      } else if (Array.isArray(params._meta && params._meta.scopes) && safeGetEnv("ZEROMCP_STRICT_SCOPES") !== "1") {
         STATE.clientScopes = params._meta.scopes.map(String);
       }
 
@@ -428,8 +606,12 @@ function handleSingleRequest(msg: any): Record<string, any> | null {
     }
 
     if (method === "tools/list") {
+      const authErr = checkSessionTokenActive();
+      if (authErr) {
+        return makeResp(reqId, undefined, { code: INVALID_PARAMS, message: authErr });
+      }
       const clientScopes = getClientScopes(params);
-      const filterUnauth = process.env.ZEROMCP_FILTER_UNAUTHORIZED_TOOLS === "1" || (params && params.filter_unauthorized === true);
+      const filterUnauth = safeGetEnv("ZEROMCP_FILTER_UNAUTHORIZED_TOOLS") === "1" || (params && params.filter_unauthorized === true);
       const toolsOut: any[] = [];
       for (const [name, spec] of Object.entries(TOOLS)) {
         const reqScopes = spec.requiredScopes || [];
@@ -450,6 +632,10 @@ function handleSingleRequest(msg: any): Record<string, any> | null {
     }
 
     if (method === "tools/call") {
+      const authErr = checkSessionTokenActive();
+      if (authErr) {
+        return makeResp(reqId, undefined, { code: INVALID_PARAMS, message: authErr });
+      }
       const toolName = params.name;
       if (typeof toolName !== "string" || !Object.prototype.hasOwnProperty.call(TOOLS, toolName)) {
         return makeResp(reqId, undefined, { code: INVALID_PARAMS, message: `Tool '${truncateStr(toolName, 64)}' not found` });
@@ -460,7 +646,7 @@ function handleSingleRequest(msg: any): Record<string, any> | null {
       if (!checkScopeAuthorized(reqScopes, clientScopes, toolName)) {
         return makeResp(reqId, undefined, {
           code: INVALID_PARAMS,
-          message: `Forbidden: client scopes [${clientScopes.join(", ")}] do not satisfy required scopes [${(reqScopes.length > 0 ? reqScopes : ['tools:' + toolName]).join(", ")}] for tool '${toolName}'`
+          message: `Forbidden: access denied for tool '${truncateStr(toolName, 64)}'`
         });
       }
       const toolArgs = params.arguments === undefined || params.arguments === null ? {} : params.arguments;
@@ -468,10 +654,13 @@ function handleSingleRequest(msg: any): Record<string, any> | null {
       if (schemaErr) return makeResp(reqId, undefined, { code: INVALID_PARAMS, message: schemaErr });
 
       try {
-        const outStr = String(TOOLS[toolName].handler(toolArgs));
+        const outStr = String(toolEntry.handler(toolArgs));
         return makeResp(reqId, { content: [{ type: "text", text: outStr }], isError: false });
       } catch (err: any) {
-        return makeResp(reqId, { content: [{ type: "text", text: `Error: ${err.message || String(err)}` }], isError: true });
+        const safeMsg = toolEntry.builtin === true
+          ? `Error: ${truncateStr(err?.message || String(err), 256)}`
+          : "Error: Tool execution failed";
+        return makeResp(reqId, { content: [{ type: "text", text: safeMsg }], isError: true });
       }
     }
 
@@ -482,76 +671,174 @@ function handleSingleRequest(msg: any): Record<string, any> | null {
   }
 }
 
-let activeRl: readline.Interface | null = null;
+let pauseInputFn: (() => void) | null = null;
+let resumeInputFn: (() => void) | null = null;
 
 function emitFrame(payload: any): void {
   try {
     const ok = process.stdout.write(JSON.stringify(payload) + "\n");
-    if (!ok && activeRl) {
-      activeRl.pause();
+    if (!ok && pauseInputFn && resumeInputFn) {
+      pauseInputFn();
       process.stdout.once("drain", () => {
-        if (activeRl) activeRl.resume();
+        if (resumeInputFn) resumeInputFn();
       });
     }
-  } catch (err) {
+  } catch {
     process.exit(0);
+  }
+}
+
+function processRawLine(lineBytes: Buffer, decoder: TextDecoder): void {
+  let lineStr: string;
+  try {
+    lineStr = decoder.decode(lineBytes).trim();
+  } catch (err: any) {
+    emitFrame(makeResp(null, undefined, { code: PARSE_ERR, message: `Parse error: UTF-8 decode error: ${err?.message || err}` }));
+    return;
+  }
+  if (!lineStr) return;
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(lineStr);
+  } catch (err: any) {
+    emitFrame(makeResp(null, undefined, { code: PARSE_ERR, message: `Parse error: ${err.message}` }));
+    return;
+  }
+
+  const badIdSlots = findInvalidTopLevelNumericIds(lineStr);
+  if (!Array.isArray(parsed) && badIdSlots.has(0) && parsed && typeof parsed === "object") {
+    parsed = { ...parsed, id: UNSAFE_NUMERIC_ID_SENTINEL };
+  } else if (Array.isArray(parsed) && badIdSlots.size > 0) {
+    parsed = parsed.map((item, idx) =>
+      badIdSlots.has(idx) && item && typeof item === "object" && !Array.isArray(item)
+        ? { ...item, id: UNSAFE_NUMERIC_ID_SENTINEL }
+        : item
+    );
+  }
+
+  try {
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0) {
+        emitFrame(makeResp(null, undefined, { code: INVALID_REQ, message: "Invalid Request: empty batch" }));
+        return;
+      }
+      if (parsed.length > MAX_BATCH) {
+        emitFrame(makeResp(null, undefined, { code: INVALID_REQ, message: `Batch size exceeds maximum of ${MAX_BATCH}` }));
+        return;
+      }
+      const resps = parsed.map(handleSingleRequest).filter((r) => r !== null);
+      if (resps.length > 0) emitFrame(resps);
+    } else {
+      const resp = handleSingleRequest(parsed);
+      if (resp !== null) emitFrame(resp);
+    }
+  } catch (err: any) {
+    process.stderr.write(`[ZeroMCP-ts-Core] Unhandled error: ${err}\n`);
+    emitFrame(makeResp(null, undefined, { code: INTERNAL_ERR, message: "Internal error" }));
   }
 }
 
 function runStdio(): void {
   if (typeof process !== "undefined" && process.stdout && typeof process.stdout.on === "function") {
-    process.stdout.on("error", (_err: any) => {
+    process.stdout.on("error", () => {
       process.exit(0);
     });
   }
 
-  const rl = readline.createInterface({
-    input: process.stdin,
-    terminal: false
-  });
-  activeRl = rl;
+  pauseInputFn = () => process.stdin.pause();
+  resumeInputFn = () => process.stdin.resume();
 
-  const encoder = new TextEncoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const PAGE_SIZE = 65536;
+  let pages: Buffer[] = [];
+  let pageOffset = 0;
+  let lineByteLen = 0;
+  let discardingOversized = false;
 
-  rl.on("line", (line: string) => {
-    if (encoder.encode(line).length >= MAX_FRAME_SIZE) {
-      emitFrame(makeResp(null, undefined, { code: PARSE_ERR, message: "Frame exceeded maximum allowed size" }));
-      return;
-    }
-    const trimmed = line.trim();
-    if (!trimmed) return;
-
-    let parsed: any;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch (err: any) {
-      emitFrame(makeResp(null, undefined, { code: PARSE_ERR, message: `Parse error: ${err.message}` }));
-      return;
-    }
-
-    try {
-      if (Array.isArray(parsed)) {
-        if (parsed.length === 0) {
-          emitFrame(makeResp(null, undefined, { code: INVALID_REQ, message: "Invalid Request: empty batch" }));
-          return;
-        }
-        if (parsed.length > MAX_BATCH) {
-          emitFrame(makeResp(null, undefined, { code: INVALID_REQ, message: `Batch size exceeds maximum of ${MAX_BATCH}` }));
-          return;
-        }
-        const resps = parsed.map(handleSingleRequest).filter((r) => r !== null);
-        if (resps.length > 0) emitFrame(resps);
-      } else {
-        const resp = handleSingleRequest(parsed);
-        if (resp !== null) emitFrame(resp);
+  const appendSliceToPages = (slice: Buffer): void => {
+    let pos = 0;
+    while (pos < slice.length) {
+      if (pages.length === 0 || pageOffset >= PAGE_SIZE) {
+        pages.push(Buffer.allocUnsafe(PAGE_SIZE));
+        pageOffset = 0;
       }
-    } catch (err: any) {
-      process.stderr.write(`[ZeroMCP-ts-Core] Unhandled error: ${err}\n`);
-      emitFrame(makeResp(null, undefined, { code: INTERNAL_ERR, message: "Internal error" }));
+      const curPage = pages[pages.length - 1];
+      const copyLen = Math.min(PAGE_SIZE - pageOffset, slice.length - pos);
+      slice.copy(curPage, pageOffset, pos, pos + copyLen);
+      pageOffset += copyLen;
+      pos += copyLen;
+      lineByteLen += copyLen;
+    }
+  };
+
+  const takeAssembledLine = (): Buffer => {
+    if (pages.length === 0) return Buffer.alloc(0);
+    const parts: Buffer[] = [];
+    for (let idx = 0; idx < pages.length - 1; idx++) {
+      parts.push(pages[idx]);
+    }
+    parts.push(pages[pages.length - 1].subarray(0, pageOffset));
+    const assembled = parts.length === 1 ? Buffer.from(parts[0]) : Buffer.concat(parts, lineByteLen);
+    pages = [];
+    pageOffset = 0;
+    lineByteLen = 0;
+    return assembled;
+  };
+
+  const resetPages = (): void => {
+    pages = [];
+    pageOffset = 0;
+    lineByteLen = 0;
+  };
+
+  process.stdin.on("data", (chunk: Buffer | string) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    let offset = 0;
+
+    while (offset < buf.length) {
+      const nlIdx = buf.indexOf(0x0a, offset);
+      if (nlIdx === -1) {
+        if (!discardingOversized) {
+          const rem = buf.subarray(offset);
+          if (lineByteLen + rem.length >= MAX_FRAME_SIZE) {
+            resetPages();
+            discardingOversized = true;
+          } else {
+            appendSliceToPages(rem);
+          }
+        }
+        break;
+      }
+
+      if (discardingOversized) {
+        emitFrame(makeResp(null, undefined, { code: PARSE_ERR, message: "Frame exceeded maximum allowed size" }));
+        discardingOversized = false;
+        resetPages();
+        offset = nlIdx + 1;
+        continue;
+      }
+
+      const segment = buf.subarray(offset, nlIdx);
+      if (lineByteLen + segment.length >= MAX_FRAME_SIZE) {
+        resetPages();
+        emitFrame(makeResp(null, undefined, { code: PARSE_ERR, message: "Frame exceeded maximum allowed size" }));
+      } else {
+        appendSliceToPages(segment);
+        const fullLine = takeAssembledLine();
+        processRawLine(fullLine, decoder);
+      }
+      offset = nlIdx + 1;
     }
   });
 
-  rl.on("close", () => {
+  process.stdin.on("end", () => {
+    if (discardingOversized) {
+      emitFrame(makeResp(null, undefined, { code: PARSE_ERR, message: "Frame exceeded maximum allowed size" }));
+    } else if (lineByteLen > 0) {
+      const tailBuf = takeAssembledLine();
+      processRawLine(tailBuf, decoder);
+    }
     if (process.stdout.writableLength > 0) {
       process.stdout.once("drain", () => process.exit(0));
     } else {
@@ -562,7 +849,7 @@ function runStdio(): void {
 
 function checkDirectRun(): boolean {
   if (typeof process === "undefined" || !process.argv || !process.argv[1]) return false;
-  const noAutoStart = String(process.env?.ZEROMCP_NO_AUTO_START || "").toLowerCase();
+  const noAutoStart = String(safeGetEnv("ZEROMCP_NO_AUTO_START") || "").toLowerCase();
   if (noAutoStart === "1" || noAutoStart === "true") return false;
   if ("main" in import.meta && (import.meta as any).main) return true;
   const rawArg = process.argv[1].replace(/\\/g, "/");

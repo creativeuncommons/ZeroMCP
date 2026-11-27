@@ -41,13 +41,16 @@ class TestScopedPermissions(unittest.TestCase):
         STATE["phase"] = "INITIALIZED"
         STATE.pop("client_scopes", None)
         STATE.pop("token_claims", None)
+        STATE.pop("token_verified", None)
 
     def tearDown(self):
         STATE["phase"] = "INITIALIZED"
         STATE.pop("client_scopes", None)
         STATE.pop("token_claims", None)
+        STATE.pop("token_verified", None)
         os.environ.pop("ZEROMCP_AUTH_SECRET", None)
         os.environ.pop("ZEROMCP_CLIENT_SCOPES", None)
+        os.environ.pop("ZEROMCP_STRICT_SCOPES", None)
 
     def test_scope_authorization_logic(self):
         # Unrestricted tool requires no scopes
