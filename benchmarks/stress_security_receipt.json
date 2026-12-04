@@ -1,0 +1,195 @@
+{
+  "package": "ZeroMCP",
+  "metadata": {
+    "timestamp_utc": "2026-12-03T18:32:28.551791+00:00",
+    "git_sha": "3a83f25",
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_count": 12,
+    "python_version": "3.12.2",
+    "peak_rss_mb": 27.84,
+    "quick": false,
+    "total_elapsed_s": 1.939
+  },
+  "stress": {
+    "python_stdio": {
+      "target": "python_stdio",
+      "workers": 8,
+      "calls_per_worker": 200,
+      "total_calls": 1600,
+      "elapsed_s": 0.937,
+      "throughput_calls_per_sec": 1708.1,
+      "p50_ms": 4.36,
+      "p95_ms": 5.729,
+      "p99_ms": 6.521,
+      "errors": 0
+    },
+    "rust_stdio": {
+      "target": "rust_stdio",
+      "workers": 8,
+      "calls_per_worker": 200,
+      "total_calls": 1600,
+      "elapsed_s": 0.881,
+      "throughput_calls_per_sec": 1815.6,
+      "p50_ms": 4.503,
+      "p95_ms": 6.223,
+      "p99_ms": 7.015,
+      "errors": 0
+    },
+    "stdio_limiter": {
+      "total_calls": 40,
+      "burst_limit": 4,
+      "allowed": 4,
+      "throttled": 36,
+      "unexpected_errors": 0,
+      "elapsed_s": 0.083,
+      "passed": true
+    },
+    "passed": true
+  },
+  "exploits": [
+    {
+      "id": "ZMCP-SEC-01",
+      "category": "StateMachine",
+      "attack_vector": "tools/call before initialize",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "resp={'code': -32600, 'message': 'Server uninitialized: initialize handshake required'}",
+      "latency_ms": 0.026
+    },
+    {
+      "id": "ZMCP-SEC-02",
+      "category": "TokenAuth",
+      "attack_vector": "Expired capability token rejected at initialize",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "Authentication failed: Token expired at 1796322738 (current time: 1796322748)",
+      "latency_ms": 0.171
+    },
+    {
+      "id": "ZMCP-SEC-03",
+      "category": "TokenAuth",
+      "attack_vector": "HMAC signature byte-flip rejected",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "Cryptographic signature mismatch",
+      "latency_ms": 0.026
+    },
+    {
+      "id": "ZMCP-SEC-04",
+      "category": "TenantIsolation",
+      "attack_vector": "Cross-tenant capability token rejected",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "Tenant mismatch: expected 'tenant-b', got 'tenant-a'",
+      "latency_ms": 0.018
+    },
+    {
+      "id": "ZMCP-SEC-05",
+      "category": "FGAC",
+      "attack_vector": "Forged clientInfo.scopes ignored when ZEROMCP_AUTH_SECRET set",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "Authentication required: missing capability token in initialize params",
+      "latency_ms": 0.006
+    },
+    {
+      "id": "ZMCP-SEC-06",
+      "category": "FGAC",
+      "attack_vector": "Explicit negation !tools:admin_delete overrides tools:* wildcard",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "Forbidden: access denied for tool 'admin_delete'",
+      "latency_ms": 0.048
+    },
+    {
+      "id": "ZMCP-SEC-07",
+      "category": "RCE_AST",
+      "attack_vector": "safe_eval_math(\"__import__('os').system('id')\")",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "rejected=True, dt=0.08ms, resp={'jsonrpc': '2.0', 'id': 99, 'result': {'content': [{'type': 'text', 'text': 'Error: Disallowed syntax: Call'}], 'isErro",
+      "latency_ms": 0.089
+    },
+    {
+      "id": "ZMCP-SEC-08",
+      "category": "RCE_AST",
+      "attack_vector": "safe_eval_math('().__class__.__base__.__subclasses__()')",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "rejected=True, dt=0.03ms, resp={'jsonrpc': '2.0', 'id': 99, 'result': {'content': [{'type': 'text', 'text': 'Error: Disallowed syntax: Call'}], 'isErro",
+      "latency_ms": 0.032
+    },
+    {
+      "id": "ZMCP-SEC-09",
+      "category": "RCE_AST",
+      "attack_vector": "safe_eval_math(\"eval('1+1')\")",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "rejected=True, dt=0.01ms, resp={'jsonrpc': '2.0', 'id': 99, 'result': {'content': [{'type': 'text', 'text': 'Error: Disallowed syntax: Call'}], 'isErro",
+      "latency_ms": 0.017
+    },
+    {
+      "id": "ZMCP-SEC-10",
+      "category": "RCE_AST",
+      "attack_vector": "safe_eval_math('(lambda: 1)()')",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "rejected=True, dt=0.02ms, resp={'jsonrpc': '2.0', 'id': 99, 'result': {'content': [{'type': 'text', 'text': 'Error: Disallowed syntax: Call'}], 'isErro",
+      "latency_ms": 0.026
+    },
+    {
+      "id": "ZMCP-SEC-11",
+      "category": "DoS_Math",
+      "attack_vector": "safe_eval_math('9**9**9')",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "rejected=True, dt=0.03ms, resp={'jsonrpc': '2.0', 'id': 99, 'result': {'content': [{'type': 'text', 'text': 'Error: Complex or non-finite numbers unsup",
+      "latency_ms": 0.027
+    },
+    {
+      "id": "ZMCP-SEC-12",
+      "category": "DoS_Math",
+      "attack_vector": "safe_eval_math('((((((((((((((((((((((((((((((((((((((((((((((((')",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "rejected=True, dt=0.14ms, resp={'jsonrpc': '2.0', 'id': 99, 'result': {'content': [{'type': 'text', 'text': 'Error: Tool execution failed'}], 'isError'",
+      "latency_ms": 0.141
+    },
+    {
+      "id": "ZMCP-SEC-13",
+      "category": "PathTraversal",
+      "attack_vector": "CAS retrieve('../../etc/passwd')",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "retrieve={'error': \"Invalid SHA-256 hash: '../../etc/passwd'\", 'found': False}, path_for_hash_raised=True",
+      "latency_ms": 0.014
+    },
+    {
+      "id": "ZMCP-SEC-14",
+      "category": "PathTraversal",
+      "attack_vector": "CAS non-hex 64-char hash",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "Invalid SHA-256 hex digest: 'gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg'",
+      "latency_ms": 0.003
+    },
+    {
+      "id": "ZMCP-SEC-15",
+      "category": "SymlinkEscape",
+      "attack_vector": "CAS symlink pointing to outside secret file",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "retrieve returned: {'error': 'CAS blob not found for hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'found': False}",
+      "latency_ms": 0.154
+    },
+    {
+      "id": "ZMCP-SEC-16",
+      "category": "TenantIsolation",
+      "attack_vector": "Cross-tenant CAS cas_fetch denied via ACL",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "{'code': -32602, 'message': 'Forbidden: CAS reference belongs to another tenant'}",
+      "latency_ms": 1.028
+    },
+    {
+      "id": "ZMCP-SEC-17",
+      "category": "InfoLeak",
+      "attack_vector": "Unhandled tool exception strips internal secret/traceback",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "{\"jsonrpc\": \"2.0\", \"id\": 20, \"result\": {\"content\": [{\"type\": \"text\", \"text\": \"Error: Tool execution failed\"}], \"isError\": true}}",
+      "latency_ms": 0.047
+    }
+  ],
+  "security_summary": {
+    "total": 17,
+    "blocked": 17,
+    "known_boundary": 0,
+    "vulnerabilities_failed": 0
+  },
+  "overall_passed": true
+}

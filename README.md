@@ -187,3 +187,13 @@ Validates:
 - Error Taxonomy (`-32700`, `-32600`, `-32601`, `-32602`, `-32603`)
 - Framing & 10 MiB Bounds
 - Token-Bucket Throttling, Batch Aggregation & Clean EOF Drain
+
+---
+
+## Reproducible Stress & Security Verification
+Verified across both **Apple Silicon (`macOS arm64`)** and **Colab `Linux x86_64` (`Python 3.13.16`, native Linux Rust)**:
+- **`macOS arm64`:** [STRESS_AND_SECURITY_REPORT.md](benchmarks/STRESS_AND_SECURITY_REPORT.md) / [stress_security_receipt.json](benchmarks/stress_security_receipt.json) — `17/17` exploits blocked (`0` fails); Python stdio `1,708.1 req/s`, Rust stdio `1,815.6 req/s`, stdio limiter PASS.
+- **`Linux x86_64`:** [LINUX_X86_64_STRESS_REPORT.md](benchmarks/LINUX_X86_64_STRESS_REPORT.md) / [linux_x86_64_receipt.json](benchmarks/linux_x86_64_receipt.json) — `17/17` exploits blocked (`0` fails); Python stdio `1,165.4 req/s`, Rust stdio `1,157.6 req/s`, stdio limiter PASS.
+```bash
+python3 benchmarks/stress_and_security.py
+```
