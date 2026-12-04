@@ -2,7 +2,7 @@
 
 [![Protocol](https://img.shields.io/badge/MCP_Spec-2024--11--05-blue.svg)](https://spec.modelcontextprotocol.io/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)]()
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-APACHE)
 [![CI Build](https://github.com/creativeuncommons/ZeroMCP/actions/workflows/release.yml/badge.svg)](https://github.com/creativeuncommons/ZeroMCP/actions)
 
 > **Ultra-lean, zero-third-party-dependency, production-grade Model Context Protocol (MCP) server implementations directly on raw JSON-RPC 2.0 over standard I/O (`stdio`).**
@@ -197,3 +197,13 @@ Verified across both **Apple Silicon (`macOS arm64`)** and **Colab `Linux x86_64
 ```bash
 python3 benchmarks/stress_and_security.py
 ```
+
+---
+
+## License
+
+Dual-licensed under either of:
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this repository shall be dual-licensed as above, without any additional terms or conditions.
