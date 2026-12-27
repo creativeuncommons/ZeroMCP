@@ -2,7 +2,7 @@
 """
 Studio Bridge ZeroMCP Server
 ============================
-Exposes local CLI bridges (Claude Opus 5.5, OpenAI Codex Astra) and
+Exposes local CLI bridges (Claude Opus, OpenAI Codex Astra) and
 sports predictive database queries as zero-dependency Model Context Protocol (MCP) tools.
 
 Enables external agents (Cursor, Claude Desktop, Antigravity) to query local subscription-backed
@@ -39,8 +39,9 @@ for _p in (CLI_BRIDGES_DIR, NFL_STUDIO_DIR):
         sys.path.insert(0, _p)
 
 try:
-    from claude_cli_bridge import query_claude, resolve_claude_binary
+    from claude_cli_bridge import DEFAULT_CLAUDE_OPUS_MODEL, query_claude, resolve_claude_binary
 except ImportError:
+    DEFAULT_CLAUDE_OPUS_MODEL = "opus"
     query_claude = None
     resolve_claude_binary = None
 
@@ -50,16 +51,22 @@ except ImportError:
     query_codex = None
     resolve_codex_binary = None
 
+try:
+    from colab_maya_bridge import check_colab_maya_health, query_colab_maya
+except ImportError:
+    check_colab_maya_health = None
+    query_colab_maya = None
+
 from zeromcp import run_stdio, TOOLS
 
 
 def _execute_claude_opus(args: Dict[str, Any]) -> str:
-    """Invokes local Claude Opus 5.5 CLI session with artifact_review tool lock by default."""
+    """Invokes local Claude Opus CLI session with artifact_review tool lock by default."""
     if not query_claude:
         raise RuntimeError("claude_cli_bridge module not found in studio path.")
     prompt = args.get("prompt", "")
     effort = args.get("effort", "high")
-    model = args.get("model", "claude-opus-5-5")
+    model = args.get("model", DEFAULT_CLAUDE_OPUS_MODEL)
     allow_readonly = bool(args.get("allow_readonly_tools", False))
     return query_claude(
         prompt,
@@ -79,6 +86,25 @@ def _execute_codex_astra(args: Dict[str, Any]) -> str:
     prompt = args.get("prompt", "")
     effort = args.get("reasoning_effort", "high")
     return query_codex(prompt, reasoning_effort=effort, timeout=240, project="StudioBridge", audit_mode="mcp_tool")
+
+
+def _execute_colab_maya(args: Dict[str, Any]) -> str:
+    """Queries tunneled Google Colab G4 Project Maya (GLM-5.3-Flash) loopback endpoint."""
+    if not query_colab_maya:
+        raise RuntimeError("colab_maya_bridge module not found in studio path.")
+    prompt = args.get("prompt", "")
+    system_context = args.get("system_context")
+    api_style = args.get("api_style", "openai")
+    model = args.get("model")
+    return query_colab_maya(
+        prompt=prompt,
+        system_context=system_context,
+        model=model,
+        api_style=api_style,
+        timeout=240,
+        project="StudioBridge",
+        audit_mode="mcp_tool",
+    )
 
 
 def _execute_sports_db(args: Dict[str, Any]) -> str:
@@ -118,14 +144,14 @@ def _execute_sports_db(args: Dict[str, Any]) -> str:
 
 STUDIO_TOOLS = {
     "query_claude_opus": {
-        "description": "Queries local Claude Opus 5.5 session via CLI bridge (zero API cost)",
+        "description": "Queries local Claude Opus session via CLI bridge (zero API cost)",
         "required_scopes": ["studio:llm:query"],
         "inputSchema": {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "Prompt text to send to Claude"},
                 "effort": {"type": "string", "enum": ["low", "medium", "high"], "default": "high"},
-                "model": {"type": "string", "default": "claude-opus-5-5"},
+                "model": {"type": "string", "default": DEFAULT_CLAUDE_OPUS_MODEL},
                 "allow_readonly_tools": {"type": "boolean", "default": False}
             },
             "required": ["prompt"]
@@ -144,6 +170,28 @@ STUDIO_TOOLS = {
             "required": ["prompt"]
         },
         "handler": _execute_codex_astra
+    },
+    "query_colab_maya": {
+        "description": "Queries tunneled Google Colab G4 Project Maya (GLM-5.3-Flash) loopback endpoint",
+        "required_scopes": ["studio:llm:query"],
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "Prompt text to send to Project Maya"},
+                "system_context": {"type": "string", "description": "Optional system directive"},
+                "api_style": {"type": "string", "enum": ["openai", "anthropic"], "default": "openai"},
+                "model": {"type": "string", "description": "Optional served model override"}
+            },
+            "required": ["prompt"]
+        },
+        "handler": _execute_colab_maya
+    },
+    "colab_g4_status": {
+        "description": "Reports health and served models of the local Colab G4 Project Maya loopback tunnel",
+        "inputSchema": {"type": "object", "properties": {}},
+        "handler": lambda _: json.dumps(
+            check_colab_maya_health() if check_colab_maya_health else {"healthy": False, "error": "bridge missing"}
+        )
     },
     "query_sports_database": {
         "description": "Executes read-only SQL queries against local NFL or NBA predictive SQLite databases",

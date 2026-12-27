@@ -4,14 +4,20 @@ ZeroMCP v2.0 — Multi-Dialect Read-Only Enterprise SQL Connector Pack
 ====================================================================
 Pure Python standard library implementation for Gate G3:
 - Shared `validate_readonly_sql(sql, dialect="generic", allow_show=False)` lexer
-  enforcing strict read-only single-statement AST-level token checks:
-  * Strips `--`, `#` (mysql/bigquery), and `/* ... */` comments (rejects
-    unterminated block comments, MySQL `/*!...*/` executable comments, and
-    `/*+...*/` optimizer hint comments).
-  * Preserves `'...'`, `"..."`, `` `...` ``, `[...]`, and `$tag$...$tag$` literals.
-  * Rejects NUL/control characters (except `\t`, `\r`, `\n`), multi-statement `;`,
-    and non-`SELECT`/`WITH`/`EXPLAIN SELECT|WITH` (optional `SHOW`) roots.
-  * Blocks DDL/DML/DCL/file/proc/admin keywords anywhere outside literals.
+  enforcing strict read-only single-statement lexical defense-in-depth (NOT a
+  full SQL AST parser; always pair with least-privilege read-only DB principals):
+  * Supports `--` (CR/LF-terminated; MySQL trailing-whitespace rule), `#`
+    (mysql/bigquery), `//` (snowflake), and `/* ... */` comments (nested for
+    postgres/redshift/snowflake/duckdb/mssql; rejects unterminated, `/*!`, `/*+`).
+  * Supports `'...'`, `E'...'` (postgres/duckdb/snowflake), BigQuery triple-single
+    and triple-double quoted strings, `"..."` (backslash-aware in mysql/bigquery/databricks),
+    Oracle `q'[...]'`, `` `...` ``, `[...]`, and positional `$tag$...$tag$`
+    literals (rejects ambiguous unquoted non-ASCII tokens consistently with Rust).
+  * Rejects NUL/control chars, non-ASCII whitespace outside literals,
+    multi-statement `;`, and non-`SELECT`/`WITH`/`EXPLAIN SELECT|WITH` (optional
+    `SHOW`) roots.
+  * Blocks DDL/DML/DCL/file/proc/admin keywords and dangerous quoted functions
+    symmetrically with `zeroguard-rs/src/g3_runtime.rs`.
 - Zero-dep adapters:
   * `SQLiteReadOnlyAdapter` (`?mode=ro`, `PRAGMA query_only=ON`, `progress_handler`
     timeout, symlink/`..` rejection, row/byte caps, `ZeroLeak` masking).
@@ -68,18 +74,62 @@ _FORBIDDEN_SQL_KEYWORDS = frozenset({
     "DO", "PREPARE", "DEALLOCATE", "LISTEN", "NOTIFY", "UNLISTEN",
     "INTO", "OUTFILE", "DUMPFILE",
     "EXPLAIN_ANALYZE", "WAITFOR", "SHUTDOWN", "KILL", "INSTALL",
-    # Dangerous file / network / proc / sleep functions across dialects
+    # Dangerous file / network / proc / sleep / dynamic-exec functions across dialects
     "PG_READ_FILE", "PG_READ_BINARY_FILE", "PG_LS_DIR", "PG_STAT_FILE",
-    "PG_SLEEP", "PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND",
+    "PG_LS_LOGDIR", "PG_LS_WALDIR", "PG_LS_TMPDIR", "PG_LS_ARCHIVE_STATUSDIR",
+    "PG_SLEEP", "PG_SLEEP_FOR", "PG_SLEEP_UNTIL",
+    "PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND",
+    "QUERY_TO_XML", "QUERY_TO_XMLSCHEMA", "QUERY_TO_XML_AND_XMLSCHEMA", "TABLE_TO_XML",
+    "SET_CONFIG",
     "LO_IMPORT", "LO_EXPORT", "LO_GET", "LO_PUT", "LO_UNLINK",
     "DBLINK", "DBLINK_EXEC", "DBLINK_CONNECT", "DBLINK_CONNECT_U",
+    "DBLINK_SEND_QUERY", "DBLINK_OPEN",
+    "BACKUP", "RESTORE", "DBCC",
     "XP_CMDSHELL", "SP_CONFIGURE", "SP_OACREATE", "SP_EXECUTESQL",
     "OPENROWSET", "OPENDATASOURCE", "OPENQUERY",
     "LOAD_FILE", "SYS_EXEC", "BENCHMARK", "SLEEP",
     "UTL_HTTP", "UTL_FILE", "UTL_TCP", "UTL_SMTP", "DBMS_PIPE", "DBMS_SCHEDULER",
-    "READ_CSV", "READ_PARQUET", "READ_JSON", "HTTPURITYPE",
+    "READ_CSV", "READ_CSV_AUTO", "READ_PARQUET", "PARQUET_SCAN",
+    "PARQUET_METADATA", "PARQUET_SCHEMA",
+    "READ_JSON", "READ_JSON_AUTO", "READ_JSON_OBJECTS", "READ_TEXT", "READ_BLOB",
+    "READ_NDJSON", "READ_NDJSON_AUTO", "READ_NDJSON_OBJECTS",
+    "SQLITE_SCAN", "POSTGRES_SCAN", "MYSQL_SCAN",
+    "QUERY", "QUERY_TABLE", "ICEBERG_SCAN", "DELTA_SCAN",
+    "GLOB", "SNIFF_CSV", "SQLITE_ATTACH", "POSTGRES_ATTACH", "MYSQL_ATTACH",
+    "HTTP_REQUEST", "READ_FILES", "REMOTE_QUERY", "AI_QUERY", "EXTERNAL_QUERY",
+    "FN_XE_FILE_TARGET_READ_FILE", "FN_GET_AUDIT_FILE", "FN_TRACE_GETTABLE",
+    "TS_STAT",
+    "DECLARE", "REVERT", "RECONFIGURE", "WRITETEXT", "UPDATETEXT", "WHILE",
+    "JAVA_METHOD", "REFLECT", "SECRET",
+    "HTTPURITYPE",
     "EXTERNAL_ACCESS", "SYSTEM",
 })
+
+_DANGEROUS_QUOTED_PREFIXES = (
+    "PG_", "LO_", "XP_", "SP_", "SYSTEM$", "DBLINK", "UTL_", "DBMS_",
+)
+_GLOBAL_FORBIDDEN_PREFIXES = (
+    "PG_", "LO_", "DBLINK", "UTL_", "DBMS_", "SYSTEM$",
+)
+_DANGEROUS_QUOTED_EXACT = frozenset({
+    "LOAD_FILE", "SYS_EXEC", "BENCHMARK", "SLEEP",
+    "QUERY_TO_XML", "QUERY_TO_XMLSCHEMA", "QUERY_TO_XML_AND_XMLSCHEMA", "TABLE_TO_XML",
+    "SET_CONFIG", "BACKUP", "RESTORE", "DBCC",
+    "OPENROWSET", "OPENDATASOURCE", "OPENQUERY",
+    "READ_CSV", "READ_CSV_AUTO", "READ_PARQUET", "PARQUET_SCAN",
+    "PARQUET_METADATA", "PARQUET_SCHEMA",
+    "READ_JSON", "READ_JSON_AUTO", "READ_JSON_OBJECTS", "READ_TEXT", "READ_BLOB",
+    "READ_NDJSON", "READ_NDJSON_AUTO", "READ_NDJSON_OBJECTS",
+    "SQLITE_SCAN", "POSTGRES_SCAN", "MYSQL_SCAN",
+    "QUERY", "QUERY_TABLE", "ICEBERG_SCAN", "DELTA_SCAN",
+    "GLOB", "SNIFF_CSV", "SQLITE_ATTACH", "POSTGRES_ATTACH", "MYSQL_ATTACH",
+    "HTTP_REQUEST", "READ_FILES", "REMOTE_QUERY", "AI_QUERY", "EXTERNAL_QUERY",
+    "FN_XE_FILE_TARGET_READ_FILE", "FN_GET_AUDIT_FILE", "FN_TRACE_GETTABLE",
+    "TS_STAT",
+    "JAVA_METHOD", "REFLECT", "SECRET", "HTTPURITYPE",
+})
+_ASCII_UPPER_TRANS = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
 _ALLOWED_SHOW_FIRST = frozenset({"TABLES", "SCHEMAS", "DATABASES", "COLUMNS", "VIEWS", "WAREHOUSES"})
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -116,10 +166,27 @@ class SQLQueryResult:
     masked_with_zeroleak: bool = False
 
 
+def _ascii_upper(s: str) -> str:
+    return s.translate(_ASCII_UPPER_TRANS)
+
+
+def _emit_quoted_ident_token(ident: str, *, dialect: str = "generic") -> str:
+    up = _ascii_upper(ident)
+    if up.startswith(_DANGEROUS_QUOTED_PREFIXES) or up in _DANGEROUS_QUOTED_EXACT:
+        return up
+    if dialect == "duckdb" and any(ch in ident for ch in (".", "/", "\\")):
+        return "__QPATH__"
+    return "__IDENT__"
+
+
+def _is_ascii_ws(ch: str) -> bool:
+    return ch in (" ", "\t", "\r", "\n")
+
+
 def _tokenize_readonly_sql(sql: str, dialect: str) -> Tuple[List[str], bool]:
     """
     Single-pass lexical scanner returning `(uppercase_tokens_outside_literals, had_trailing_only_semicolon)`.
-    Raises `SQLValidationError` on comments, control chars, unterminated literals, or multi-statement `;`.
+    Enforces an explicit dialect subset synchronized identically with `zeroguard-rs/src/g3_runtime.rs`.
     """
     if type(sql) is not str:
         raise SQLValidationError("SQL_INVALID", "SQL query must be a string")
@@ -132,49 +199,136 @@ def _tokenize_readonly_sql(sql: str, dialect: str) -> Tuple[List[str], bool]:
 
     d = dialect.lower()
     allow_hash_comment = d in ("mysql", "bigquery")
-    allow_backslash_sq = d in ("mysql", "bigquery", "snowflake", "databricks")
+    allow_slash_comment = d == "snowflake"
+    mysql_dash_ws = d == "mysql"
+    reject_cr_in_line_comment = d == "mysql"
+    allow_backslash_sq = d in ("mysql", "bigquery", "snowflake", "databricks", "redshift")
+    allow_backslash_dq = d in ("mysql", "bigquery", "databricks")
+    allow_backslash_bt = d == "bigquery"
+    allow_raw_string = d == "databricks"
+    allow_escape_sq = d in ("postgres", "duckdb", "snowflake", "generic")
+    allow_triple = d == "bigquery"
+    allow_oracle_q = d == "oracle"
     allow_dollar = d in ("postgres", "redshift", "snowflake", "duckdb", "generic")
-    allow_nested_comments = d in ("postgres", "redshift", "snowflake", "duckdb")
+    allow_nested_comments = d in ("postgres", "redshift", "duckdb", "mssql", "databricks")
+    reject_nested_comments = d == "snowflake"
     n = len(sql)
     i = 0
     tokens: List[str] = []
     seen_semicolon = False
     tokens_after_semicolon = False
+    prev_was_escape_str = False
+    saw_newline_since_escape_str = False
 
     def _emit_token(tok: str) -> None:
-        nonlocal tokens_after_semicolon
+        nonlocal tokens_after_semicolon, prev_was_escape_str, saw_newline_since_escape_str
         if seen_semicolon:
             tokens_after_semicolon = True
         tokens.append(tok)
+        if tok != "__STR__":
+            prev_was_escape_str = False
+            saw_newline_since_escape_str = False
+
+    def _scan_quoted(quote_char: str, allow_bs: bool, allow_double_quote_escape: bool = True) -> str:
+        nonlocal i
+        i += 1
+        closed = False
+        buf: List[str] = []
+        while i < n:
+            c = sql[i]
+            if allow_bs and c == "\\":
+                if i + 1 >= n:
+                    raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Dangling backslash in quoted literal")
+                buf.append(sql[i + 1])
+                i += 2
+                continue
+            if c == quote_char:
+                if allow_double_quote_escape and i + 1 < n and sql[i + 1] == quote_char:
+                    buf.append(quote_char)
+                    i += 2
+                    continue
+                i += 1
+                closed = True
+                break
+            buf.append(c)
+            i += 1
+        if not closed:
+            raise SQLValidationError("SQL_UNTERMINATED_LITERAL", f"Unterminated {quote_char}-quoted literal")
+        return "".join(buf)
+
+    def _scan_triple_quoted(quote_char: str) -> None:
+        nonlocal i
+        delim = quote_char * 3
+        i += 3
+        while i < n:
+            c = sql[i]
+            if c == "\\":
+                if i + 1 >= n:
+                    raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Dangling backslash in triple-quoted literal")
+                i += 2
+                continue
+            if sql.startswith(delim, i):
+                i += 3
+                return
+            i += 1
+        raise SQLValidationError("SQL_UNTERMINATED_LITERAL", f"Unterminated {delim} triple-quoted literal")
 
     while i < n:
         ch = sql[i]
-        # Whitespace
-        if ch.isspace():
+        oc = ord(ch)
+        if _is_ascii_ws(ch):
+            if prev_was_escape_str and ch in ("\r", "\n"):
+                saw_newline_since_escape_str = True
             i += 1
             continue
-        # Line comment: --
+        if oc > 127:
+            raise SQLValidationError("SQL_NON_ASCII_TOKEN", "Ambiguous unquoted non-ASCII character outside literal/comment")
+        # Line comment: -- (terminated at LF/CR; MySQL rejects bare CR & requires following ASCII ws/EOF)
         if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            is_comment = True
+            if mysql_dash_ws and i + 2 < n and not _is_ascii_ws(sql[i + 2]):
+                is_comment = False
+            if is_comment:
+                i += 2
+                while i < n and sql[i] != "\n":
+                    if sql[i] == "\r":
+                        if reject_cr_in_line_comment:
+                            raise SQLValidationError("SQL_FORBIDDEN_COMMENT", "Bare CR inside MySQL line comment is forbidden")
+                        break
+                    i += 1
+                continue
+        # Snowflake // line comment (terminated at LF or CR)
+        if allow_slash_comment and ch == "/" and i + 1 < n and sql[i + 1] == "/":
             i += 2
-            while i < n and sql[i] != "\n":
+            while i < n and sql[i] not in ("\n", "\r"):
                 i += 1
             continue
-        # MySQL / BigQuery # line comment
+        # MySQL / BigQuery # line comment (MySQL rejects bare CR)
         if allow_hash_comment and ch == "#":
             i += 1
             while i < n and sql[i] != "\n":
+                if sql[i] == "\r":
+                    if reject_cr_in_line_comment:
+                        raise SQLValidationError("SQL_FORBIDDEN_COMMENT", "Bare CR inside MySQL # comment is forbidden")
+                    break
                 i += 1
             continue
-        # Block comment: /* ... */ (forbid /*! executable and /*+ optimizer hints; handle nesting)
+        # Block comment: /* ... */ (forbid /*!, /*+, /*M! executable/hint comments; handle nesting)
         if ch == "/" and i + 1 < n and sql[i + 1] == "*":
             if i + 2 < n and sql[i + 2] in ("!", "+"):
                 raise SQLValidationError("SQL_FORBIDDEN_COMMENT", "Conditional/hint block comments (/*!, /*+) are forbidden")
+            if i + 3 < n and sql[i + 2] in ("M", "m") and sql[i + 3] == "!":
+                raise SQLValidationError("SQL_FORBIDDEN_COMMENT", "MariaDB executable block comment (/*M!) is forbidden")
             i += 2
             depth = 1
             while i + 1 < n and depth > 0:
                 if sql[i] == "/" and sql[i + 1] == "*":
                     if i + 2 < n and sql[i + 2] in ("!", "+"):
                         raise SQLValidationError("SQL_FORBIDDEN_COMMENT", "Nested conditional/hint block comments are forbidden")
+                    if i + 3 < n and sql[i + 2] in ("M", "m") and sql[i + 3] == "!":
+                        raise SQLValidationError("SQL_FORBIDDEN_COMMENT", "Nested MariaDB executable block comment is forbidden")
+                    if reject_nested_comments:
+                        raise SQLValidationError("SQL_FORBIDDEN_COMMENT", "Ambiguous nested block comment opener is forbidden")
                     if allow_nested_comments:
                         depth += 1
                         i += 2
@@ -187,94 +341,90 @@ def _tokenize_readonly_sql(sql: str, dialect: str) -> Tuple[List[str], bool]:
             if depth != 0:
                 raise SQLValidationError("SQL_UNTERMINATED_COMMENT", "Unterminated /* block comment")
             continue
-        # Semicolon
         if ch == ";":
             if seen_semicolon:
                 raise SQLValidationError("SQL_MULTI_STATEMENT", "Multiple semicolons / statements are forbidden")
             seen_semicolon = True
             i += 1
             continue
-        # Single-quoted string literal
-        if ch == "'":
+        # PostgreSQL Unicode escaped identifiers/strings U&"..." / U&'...'
+        if ch in ("U", "u") and i + 2 < n and sql[i + 1] == "&" and sql[i + 2] in ('"', "'"):
+            raise SQLValidationError("SQL_FORBIDDEN_SYNTAX", "Unicode-escaped identifiers/strings (U&...) are forbidden")
+        # Oracle national-char alternative quoting nq'[...]' / NQ'[...]'
+        if allow_oracle_q and ch in ("n", "N") and i + 2 < n and sql[i + 1] in ("q", "Q") and sql[i + 2] == "'":
+            raise SQLValidationError("SQL_FORBIDDEN_SYNTAX", "Oracle nq'...' alternative quoting is forbidden")
+        # Databricks raw string literals r'...' / R'...' / r"..." / R"..." (no backslash OR doubled-quote escapes)
+        if allow_raw_string and ch in ("r", "R") and i + 1 < n and sql[i + 1] in ("'", '"'):
+            qchar = sql[i + 1]
             i += 1
-            closed = False
-            while i < n:
-                c = sql[i]
-                if allow_backslash_sq and c == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if c == "'":
-                    if i + 1 < n and sql[i + 1] == "'":
-                        i += 2
-                        continue
-                    i += 1
-                    closed = True
-                    break
-                i += 1
-            if not closed:
-                raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated single-quoted string literal")
+            _scan_quoted(qchar, False, allow_double_quote_escape=False)
             _emit_token("__STR__")
             continue
-        # Dollar-quoted string literal $tag$...$tag$
+        # Escape string E'...' / e'...' (postgres, duckdb, snowflake, generic)
+        if allow_escape_sq and ch in ("E", "e") and i + 1 < n and sql[i + 1] == "'":
+            i += 1
+            _scan_quoted("'", True)
+            _emit_token("__STR__")
+            prev_was_escape_str = True
+            saw_newline_since_escape_str = False
+            continue
+        # Oracle alternative quoting q'[...]' / Q'[...]'
+        if allow_oracle_q and ch in ("q", "Q") and i + 1 < n and sql[i + 1] == "'":
+            if i + 2 >= n:
+                raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated Oracle q-quote literal")
+            opener = sql[i + 2]
+            if ord(opener) <= 32 or ord(opener) >= 127:
+                raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Invalid Oracle q-quote delimiter")
+            closer = {"[": "]", "(": ")", "{": "}", "<": ">"}.get(opener, opener)
+            end_marker = closer + "'"
+            end_idx = sql.find(end_marker, i + 3)
+            if end_idx == -1:
+                raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated Oracle q-quote literal")
+            i = end_idx + 2
+            _emit_token("__STR__")
+            continue
+        # BigQuery triple-quoted string literals '''...''' / """..."""
+        if allow_triple and ch in ("'", '"') and i + 2 < n and sql[i + 1] == ch and sql[i + 2] == ch:
+            _scan_triple_quoted(ch)
+            _emit_token("__STR__")
+            continue
+        if ch == "'":
+            # Postgres/DuckDB newline-separated continuation after E'...' stays in escape mode!
+            if allow_escape_sq and prev_was_escape_str and saw_newline_since_escape_str:
+                raise SQLValidationError("SQL_FORBIDDEN_SYNTAX", "Multiline string continuation after E'...' is forbidden")
+            _scan_quoted("'", allow_backslash_sq)
+            _emit_token("__STR__")
+            continue
+        # Dollar-quoted string literal $tag$...$tag$ (positional regex, cannot attach to preceding ident char)
         if allow_dollar and ch == "$":
-            m = re.match(r"^\$([A-Za-z_][A-Za-z0-9_]*)?\$", sql[i:])
-            if m:
-                delim = m.group(0)
-                end_idx = sql.find(delim, i + len(delim))
-                if end_idx == -1:
-                    raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated dollar-quoted literal")
-                i = end_idx + len(delim)
-                _emit_token("__STR__")
-                continue
-            # Snowflake SYSTEM$... identifier check
+            prev_is_ident = i > 0 and (
+                (sql[i - 1].isascii() and (sql[i - 1].isalnum() or sql[i - 1] in ("_", "$")))
+                or ord(sql[i - 1]) > 127
+            )
+            if not prev_is_ident:
+                m = _DOLLAR_TAG_RE.match(sql, i)
+                if m:
+                    delim = m.group(0)
+                    end_idx = sql.find(delim, m.end())
+                    if end_idx == -1:
+                        raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated dollar-quoted literal")
+                    i = end_idx + len(delim)
+                    _emit_token("__STR__")
+                    continue
             i += 1
             _emit_token("$")
             continue
-        # Double-quoted identifier
         if ch == '"':
-            start = i + 1
-            i += 1
-            closed = False
-            buf: List[str] = []
-            while i < n:
-                c = sql[i]
-                if c == '"':
-                    if i + 1 < n and sql[i + 1] == '"':
-                        buf.append('"')
-                        i += 2
-                        continue
-                    i += 1
-                    closed = True
-                    break
-                buf.append(c)
-                i += 1
-            if not closed:
-                raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated double-quoted identifier")
-            ident = "".join(buf)
-            _emit_token(ident.upper() if ident.upper().startswith(("PG_", "LO_", "XP_", "SP_", "SYSTEM$", "DBLINK", "UTL_", "DBMS_")) else "__IDENT__")
+            ident = _scan_quoted('"', allow_backslash_dq)
+            if allow_backslash_dq:
+                _emit_token("__STR__")
+            else:
+                _emit_token(_emit_quoted_ident_token(ident, dialect=d))
             continue
-        # Backtick identifier (BigQuery / MySQL / Databricks)
         if ch == "`":
-            i += 1
-            closed = False
-            buf = []
-            while i < n:
-                c = sql[i]
-                if c == "`":
-                    if i + 1 < n and sql[i + 1] == "`":
-                        buf.append("`")
-                        i += 2
-                        continue
-                    i += 1
-                    closed = True
-                    break
-                buf.append(c)
-                i += 1
-            if not closed:
-                raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated backtick identifier")
-            _emit_token("__IDENT__")
+            ident = _scan_quoted("`", allow_backslash_bt)
+            _emit_token(_emit_quoted_ident_token(ident, dialect=d))
             continue
-        # Bracket identifier [col] (MSSQL)
         if ch == "[" and d in ("mssql", "generic"):
             i += 1
             closed = False
@@ -293,24 +443,39 @@ def _tokenize_readonly_sql(sql: str, dialect: str) -> Tuple[List[str], bool]:
                 i += 1
             if not closed:
                 raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated bracket identifier")
-            _emit_token("__IDENT__")
+            _emit_token(_emit_quoted_ident_token("".join(buf), dialect=d))
             continue
-        # Identifier / Keyword (include $ for SYSTEM$... Snowflake functions)
-        if ch.isalpha() or ch == "_":
+        if ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_":
             start = i
             i += 1
-            while i < n and (sql[i].isalnum() or sql[i] in ("_", "$")):
-                i += 1
-            tok = sql[start:i].upper()
-            _emit_token(tok)
+            while i < n:
+                c = sql[i]
+                if ("A" <= c <= "Z") or ("a" <= c <= "z") or ("0" <= c <= "9") or c in ("_", "$"):
+                    i += 1
+                else:
+                    break
+            _emit_token(_ascii_upper(sql[start:i]))
             continue
-        # Numeric literal
-        if ch.isdigit():
-            while i < n and (sql[i].isalnum() or sql[i] == "."):
+        if "0" <= ch <= "9":
+            # Strict numeric grammar: reject digits immediately glued to identifier letters (e.g. MSSQL `1DELETE`)
+            has_dot = False
+            while i < n and (("0" <= sql[i] <= "9") or (sql[i] == "." and not has_dot)):
+                if sql[i] == ".":
+                    has_dot = True
                 i += 1
+            # Optional scientific exponent [eE][+-]?[0-9]+
+            if i < n and sql[i] in ("e", "E"):
+                j = i + 1
+                if j < n and sql[j] in ("+", "-"):
+                    j += 1
+                if j < n and "0" <= sql[j] <= "9":
+                    i = j
+                    while i < n and "0" <= sql[i] <= "9":
+                        i += 1
+            if i < n and (("A" <= sql[i] <= "Z") or ("a" <= sql[i] <= "z") or sql[i] == "_"):
+                raise SQLValidationError("SQL_FORBIDDEN_SYNTAX", "Numeric literal immediately followed by identifier character is forbidden")
             _emit_token("__NUM__")
             continue
-        # Punctuation / operators
         _emit_token(ch)
         i += 1
 
@@ -329,7 +494,9 @@ def validate_readonly_sql(
     Validates that `sql` is a single read-only query (`SELECT`, `WITH`, `EXPLAIN SELECT|WITH`,
     or optional `SHOW`). Returns the stripped query on success, or raises `SQLValidationError`.
     """
-    d = (dialect or "generic").lower()
+    if type(dialect) is not str or not dialect.isascii():
+        raise SQLValidationError("SQL_UNSUPPORTED_DIALECT", f"Unsupported SQL dialect: {dialect!r}")
+    d = dialect.lower()
     if d not in SUPPORTED_SQL_DIALECTS:
         raise SQLValidationError("SQL_UNSUPPORTED_DIALECT", f"Unsupported SQL dialect: {dialect!r}")
     tokens, _had_semi = _tokenize_readonly_sql(sql, d)
@@ -350,14 +517,32 @@ def validate_readonly_sql(
     else:
         raise SQLValidationError("SQL_NON_READONLY", f"Statement starting with {first!r} is forbidden (read-only SELECT/WITH only)")
 
-    # Scan EVERY token for forbidden DDL/DML/DCL/file/proc/SYSTEM$ calls
+    # Scan EVERY token for forbidden DDL/DML/DCL/file/proc/prefix calls
+    _from_clause_end = frozenset({
+        "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "OFFSET",
+        "UNION", "INTERSECT", "EXCEPT", "SELECT", "WITH", "QUALIFY",
+        "WINDOW", "FETCH", "ON", "USING", "VALUES", "SET",
+    })
+    from_stack: List[bool] = [False]
     for tok in tokens:
         if tok in _FORBIDDEN_SQL_KEYWORDS:
             raise SQLValidationError("SQL_FORBIDDEN_KEYWORD", f"Forbidden SQL keyword/function: {tok}")
-        if tok.startswith("SYSTEM$"):
-            raise SQLValidationError("SQL_FORBIDDEN_KEYWORD", f"Forbidden Snowflake SYSTEM$ function: {tok}")
+        if tok.startswith(_GLOBAL_FORBIDDEN_PREFIXES):
+            raise SQLValidationError("SQL_FORBIDDEN_KEYWORD", f"Forbidden SQL prefix function: {tok}")
         if d == "mssql" and tok.startswith(("XP_", "SP_")):
             raise SQLValidationError("SQL_FORBIDDEN_KEYWORD", f"Forbidden MSSQL extended/system procedure: {tok}")
+        if d == "duckdb":
+            if tok == "(":
+                from_stack.append(False)
+            elif tok == ")":
+                if len(from_stack) > 1:
+                    from_stack.pop()
+            elif tok in ("FROM", "JOIN"):
+                from_stack[-1] = True
+            elif tok in _from_clause_end:
+                from_stack[-1] = False
+            elif from_stack[-1] and tok in ("__STR__", "__QPATH__"):
+                raise SQLValidationError("SQL_FORBIDDEN_KEYWORD", "DuckDB path-as-table literal or quoted path in FROM/JOIN is forbidden")
 
     return sql.strip()
 
@@ -385,9 +570,19 @@ def _mask_rows_if_enabled(
     masker: Optional[Any],
     trace_id: str,
     max_bytes: int,
-) -> Tuple[Tuple[Tuple[Any, ...], ...], bool]:
+) -> Tuple[Tuple[str, ...], Tuple[Tuple[Any, ...], ...], bool]:
+    masked_cols: List[str] = []
+    total_bytes = 0
+    for c in columns:
+        col_str = str(c)
+        if masker is not None:
+            col_str = masker.mask(col_str, trace_id).redacted_transport
+        total_bytes += len(col_str.encode("utf-8", errors="replace"))
+        if total_bytes > max_bytes:
+            return tuple(masked_cols), (), True
+        masked_cols.append(col_str)
+    out_cols = tuple(masked_cols)
     out_rows: List[Tuple[Any, ...]] = []
-    total_bytes = sum(len(str(c).encode("utf-8", errors="replace")) for c in columns)
     for row in rows:
         cells: List[Any] = []
         for val in row:
@@ -399,10 +594,10 @@ def _mask_rows_if_enabled(
                 val_out = val
             total_bytes += len(str(val_out).encode("utf-8", errors="replace"))
             if total_bytes > max_bytes:
-                return tuple(out_rows), True
+                return out_cols, tuple(out_rows), True
             cells.append(val_out)
         out_rows.append(tuple(cells))
-    return tuple(out_rows), False
+    return out_cols, tuple(out_rows), False
 
 
 class SQLReadOnlyAdapter(Protocol):
@@ -472,11 +667,11 @@ class SQLiteReadOnlyAdapter:
             truncated = len(raw_rows) > self.max_rows
             if truncated:
                 raw_rows = raw_rows[: self.max_rows]
-            masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
+            masked_cols, masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
             elapsed = (time.perf_counter() - t0) * 1000.0
             return SQLQueryResult(
                 dialect=self.dialect,
-                columns=cols,
+                columns=masked_cols,
                 rows=masked_rows,
                 truncated=truncated or byte_trunc,
                 row_count=len(masked_rows),
@@ -544,7 +739,16 @@ class PEP249ReadOnlyAdapter:
         t0 = time.perf_counter()
         conn = self.conn_factory()
         cur = None
+        rollback_err: Optional[Exception] = None
         try:
+            if self.apply_preamble and self.dialect in ("postgres", "redshift", "mysql", "oracle"):
+                if getattr(conn, "autocommit", None) is True:
+                    try:
+                        conn.autocommit = False
+                    except Exception as exc:
+                        raise SQLAdapterError("SQL_READONLY_VIOLATION", f"Cannot disable autocommit for {self.dialect}") from exc
+                    if getattr(conn, "autocommit", None) is True:
+                        raise SQLAdapterError("SQL_READONLY_VIOLATION", f"autocommit remained True for {self.dialect}")
             cur = conn.cursor()
             if self.apply_preamble:
                 t_ms = max(1, int(self.timeout_s * 1000))
@@ -560,11 +764,11 @@ class PEP249ReadOnlyAdapter:
             truncated = len(raw_rows) > self.max_rows
             if truncated:
                 raw_rows = raw_rows[: self.max_rows]
-            masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
+            masked_cols, masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
             elapsed = (time.perf_counter() - t0) * 1000.0
             return SQLQueryResult(
                 dialect=self.dialect,
-                columns=cols,
+                columns=masked_cols,
                 rows=masked_rows,
                 truncated=truncated or byte_trunc,
                 row_count=len(masked_rows),
@@ -579,13 +783,17 @@ class PEP249ReadOnlyAdapter:
                     pass
             try:
                 conn.rollback()
-            except Exception:
-                pass
+            except Exception as exc:
+                rollback_err = exc
             if self.close_conn and hasattr(conn, "close"):
                 try:
                     conn.close()
                 except Exception:
                     pass
+            if rollback_err is not None and not isinstance(rollback_err, AttributeError):
+                import sys as _sys
+                if _sys.exc_info()[0] is None:
+                    raise SQLAdapterError("SQL_ROLLBACK_FAILED", "Read-only transaction rollback failed") from rollback_err
 
 
 class SnowflakeSQLAPIAdapter:
@@ -666,17 +874,20 @@ class SnowflakeSQLAPIAdapter:
         data = json.loads(resp.body.decode("utf-8"))
         if data.get("code") not in (None, "090001") and data.get("statementStatusUrl") and "data" not in data:
             raise SQLAdapterError("SQL_QUERY_INCOMPLETE", "Snowflake query did not return terminal inline data")
-        row_type = data.get("resultSetMetaData", {}).get("rowType", [])
+        meta = data.get("resultSetMetaData", {})
+        row_type = meta.get("rowType", [])
         cols = tuple(str(c.get("name", "")) for c in row_type)
         raw_rows = list(data.get("data", []))
-        truncated = len(raw_rows) > self.max_rows
-        if truncated:
+        part_info = meta.get("partitionInfo", [])
+        has_extra_partitions = isinstance(part_info, list) and len(part_info) > 1
+        truncated = len(raw_rows) >= self.max_rows or has_extra_partitions
+        if len(raw_rows) > self.max_rows:
             raw_rows = raw_rows[: self.max_rows]
-        masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
+        masked_cols, masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
         elapsed = (time.perf_counter() - t0) * 1000.0
         return SQLQueryResult(
             dialect=self.dialect,
-            columns=cols,
+            columns=masked_cols,
             rows=masked_rows,
             truncated=truncated or byte_trunc,
             row_count=len(masked_rows),
@@ -706,6 +917,7 @@ class BigQueryRESTAdapter:
         max_bytes: int = 2 * 1024 * 1024,
         timeout_ms: int = 10_000,
         allow_show: bool = False,
+        dry_run_validate: bool = False,
         masker: Optional[Any] = None,
         trace_id: str = "sql-bigquery",
     ):
@@ -724,6 +936,7 @@ class BigQueryRESTAdapter:
         self.max_bytes = int(max_bytes)
         self.timeout_ms = int(timeout_ms)
         self.allow_show = allow_show
+        self.dry_run_validate = bool(dry_run_validate)
         self.masker = masker
         self.trace_id = trace_id
 
@@ -746,6 +959,21 @@ class BigQueryRESTAdapter:
         headers = dict(self.auth_headers_fn())
         headers["Content-Type"] = "application/json"
         headers["Accept"] = "application/json"
+        if self.dry_run_validate:
+            dry_payload = dict(payload)
+            dry_payload["dryRun"] = True
+            dry_resp = self.egress_adapter.request(
+                "POST",
+                self.url,
+                headers=headers,
+                body=json.dumps(dry_payload, separators=(",", ":")).encode("utf-8"),
+            )
+            if dry_resp.status < 200 or dry_resp.status >= 300:
+                raise SQLAdapterError("SQL_UPSTREAM_ERROR", f"BigQuery dry-run returned HTTP {dry_resp.status}")
+            dry_data = json.loads(dry_resp.body.decode("utf-8"))
+            stmt_type = (dry_data.get("statistics", {}).get("query", {}) or {}).get("statementType")
+            if stmt_type is not None and stmt_type != "SELECT":
+                raise SQLAdapterError("SQL_NON_READONLY", f"BigQuery dry-run statementType={stmt_type!r} is not SELECT")
         resp = self.egress_adapter.request(
             "POST",
             self.url,
@@ -765,11 +993,11 @@ class BigQueryRESTAdapter:
             raw_rows = raw_rows[: self.max_rows]
         bytes_scanned_raw = data.get("totalBytesProcessed")
         bytes_scanned = int(bytes_scanned_raw) if isinstance(bytes_scanned_raw, (int, str)) and str(bytes_scanned_raw).isdigit() else None
-        masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
+        masked_cols, masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
         elapsed = (time.perf_counter() - t0) * 1000.0
         return SQLQueryResult(
             dialect=self.dialect,
-            columns=cols,
+            columns=masked_cols,
             rows=masked_rows,
             truncated=truncated or byte_trunc,
             row_count=len(masked_rows),
@@ -856,17 +1084,20 @@ class DatabricksSQLAPIAdapter:
         if st_state is not None and st_state != "SUCCEEDED":
             raise SQLAdapterError("SQL_QUERY_INCOMPLETE", f"Databricks statement state is {st_state!r}, not SUCCEEDED")
         manifest = data.get("manifest", {})
+        result_obj = data.get("result", {})
         schema_cols = manifest.get("schema", {}).get("columns", [])
         cols = tuple(str(c.get("name", "")) for c in schema_cols)
-        raw_rows = list(data.get("result", {}).get("data_array", []))
-        truncated = bool(manifest.get("truncated", False)) or len(raw_rows) > self.max_rows
+        raw_rows = list(result_obj.get("data_array", []))
+        total_chunks = int(manifest.get("total_chunk_count", 1) or 1)
+        has_more_chunks = total_chunks > 1 or result_obj.get("next_chunk_index") is not None
+        truncated = bool(manifest.get("truncated", False)) or has_more_chunks or len(raw_rows) > self.max_rows
         if len(raw_rows) > self.max_rows:
             raw_rows = raw_rows[: self.max_rows]
-        masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
+        masked_cols, masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
         elapsed = (time.perf_counter() - t0) * 1000.0
         return SQLQueryResult(
             dialect=self.dialect,
-            columns=cols,
+            columns=masked_cols,
             rows=masked_rows,
             truncated=truncated or byte_trunc,
             row_count=len(masked_rows),
@@ -888,7 +1119,7 @@ class EnterpriseSQLConnector:
         *,
         registry: Optional[Any] = None,
         enforcer: Optional[Any] = None,
-        access_mode_name: str = "VERIFIED_READ",
+        access_mode_name: str = "SENSITIVE_READ",
         required_scopes: Tuple[str, ...] = (),
         version: str = "1.0.0",
         allow_show: bool = False,
