@@ -1,3 +1,4 @@
+mod registry;
 use std::sync::atomic::{AtomicU8, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

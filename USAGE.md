@@ -13,6 +13,25 @@ ZeroMCP implements the core JSON-RPC 2.0 wire protocol and MCP 2024-11-05 tool s
 
 ---
 
+## Multi-Dialect Read-Only SQL & Solo Git Connectors (v2.0 Gate G3)
+
+ZeroMCP ships zero-dependency, read-only connectors in `zeromcp-py/enterprise_sql_connector.py` and `zeromcp-py/solo_local_pack.py`:
+
+- **SQL Lexer (`validate_readonly_sql`):** Allows single `SELECT`, `WITH`, `EXPLAIN SELECT|WITH` (and optional `SHOW` allowlist) while blocking DML/DDL/DCL/TCL, multi-statement `;`, conditional/hint comments (`/*!`, `/*+`), `SYSTEM$*`, `pg_read_file`, `xp_cmdshell`, `lo_import`, `dblink`, `INTO OUTFILE`, and NUL/control bytes. **Defense-in-depth:** always pair with least-privilege read-only database roles.
+- **Zero-Dep Adapters:**
+  - `SQLiteReadOnlyAdapter` (`?mode=ro`, `query_only=ON`, `progress_handler` timeout, symlink/`..` reject, `ZeroLeak` masking)
+  - `PEP249ReadOnlyAdapter` (`postgres`, `redshift`, `snowflake`, `databricks`, `mssql`, `oracle`, `mysql`, `duckdb`; read-only preamble, `fetchmany(max_rows + 1)`, unconditional `rollback()` + `close()`)
+  - HTTPS SQL REST API adapters routed through Gate G2 `PinnedEgressHTTPAdapter`: `SnowflakeSQLAPIAdapter` (`/api/v2/statements`), `BigQueryRESTAdapter` (`/bigquery/v2/projects/{project}/queries` w/ `maximumBytesBilled` & `useLegacySql: false`), `DatabricksSQLAPIAdapter` (`/api/2.0/sql/statements`).
+- **Git Connector (`ReadOnlyGitConnector`):** Allowlists `status`, `log`, `diff`, `show`, listing-only `branch`, and `rev-parse` with `shell=False`, dangerous flag blocking (`-c`, `--ext-diff`, `--no-index`, `--output`), bounded incremental stdout draining, and `ZeroLeak` masking.
+
+```python
+from enterprise_sql_connector import EnterpriseSQLConnector, SQLiteReadOnlyAdapter
+connector = EnterpriseSQLConnector(SQLiteReadOnlyAdapter("/path/to/readonly.db", allowed_root="/path/to"))
+result = connector.query("SELECT id, name FROM accounts LIMIT 10")
+```
+
+---
+
 ## 1. Variant Selection & Implementation Matrix
 
 | Variant | Distribution Format | Build Dependencies | Runtime Dependencies | Verification Status | Recommended Use Case |

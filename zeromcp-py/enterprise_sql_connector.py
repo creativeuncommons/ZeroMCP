@@ -1,0 +1,968 @@
+#!/usr/bin/env python3
+"""
+ZeroMCP v2.0 — Multi-Dialect Read-Only Enterprise SQL Connector Pack
+====================================================================
+Pure Python standard library implementation for Gate G3:
+- Shared `validate_readonly_sql(sql, dialect="generic", allow_show=False)` lexer
+  enforcing strict read-only single-statement AST-level token checks:
+  * Strips `--`, `#` (mysql/bigquery), and `/* ... */` comments (rejects
+    unterminated block comments, MySQL `/*!...*/` executable comments, and
+    `/*+...*/` optimizer hint comments).
+  * Preserves `'...'`, `"..."`, `` `...` ``, `[...]`, and `$tag$...$tag$` literals.
+  * Rejects NUL/control characters (except `\t`, `\r`, `\n`), multi-statement `;`,
+    and non-`SELECT`/`WITH`/`EXPLAIN SELECT|WITH` (optional `SHOW`) roots.
+  * Blocks DDL/DML/DCL/file/proc/admin keywords anywhere outside literals.
+- Zero-dep adapters:
+  * `SQLiteReadOnlyAdapter` (`?mode=ro`, `PRAGMA query_only=ON`, `progress_handler`
+    timeout, symlink/`..` rejection, row/byte caps, `ZeroLeak` masking).
+  * `PEP249ReadOnlyAdapter` (dialects: `postgres`, `redshift`, `snowflake`,
+    `databricks`, `mssql`, `oracle`, `mysql`, `duckdb`; read-only preamble,
+    `fetchmany(max_rows + 1)`, `ZeroLeak` masking, unconditional `conn.rollback()`).
+  * HTTPS SQL API adapters routed exclusively through Gate G2 `PinnedEgressHTTPAdapter`:
+    - `SnowflakeSQLAPIAdapter` (`POST /api/v2/statements`)
+    - `BigQueryRESTAdapter` (`POST /bigquery/v2/projects/{project}/queries` w/ `maximumBytesBilled`)
+    - `DatabricksSQLAPIAdapter` (`POST /api/2.0/sql/statements`)
+- `EnterpriseSQLConnector`: Registers schema-pinned `sql.<dialect>.query@1.0.0` in
+  `ToolRegistry` and routes every execution through `AuthoritativeEnforcer` (when wired)
+  + `validate_readonly_sql` + adapter + `ZeroLeak`.
+
+Zero external dependencies: 100% Python standard library.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+from urllib.parse import quote
+
+SUPPORTED_SQL_DIALECTS = frozenset({
+    "generic",
+    "sqlite",
+    "postgres",
+    "redshift",
+    "snowflake",
+    "bigquery",
+    "databricks",
+    "mssql",
+    "oracle",
+    "mysql",
+    "duckdb",
+})
+
+_FORBIDDEN_SQL_KEYWORDS = frozenset({
+    # DML / DDL / DCL / TCL
+    "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE",
+    "DROP", "ALTER", "CREATE", "TRUNCATE", "RENAME",
+    "GRANT", "REVOKE", "DENY",
+    "COPY", "CALL", "EXEC", "EXECUTE", "ATTACH", "DETACH",
+    "PRAGMA", "VACUUM", "REINDEX", "ANALYZE",
+    "LOAD", "IMPORT", "EXPORT", "PUT", "GET", "REMOVE", "UNDROP",
+    "SET", "RESET", "USE",
+    "BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "LOCK", "UNLOCK",
+    "DO", "PREPARE", "DEALLOCATE", "LISTEN", "NOTIFY", "UNLISTEN",
+    "INTO", "OUTFILE", "DUMPFILE",
+    "EXPLAIN_ANALYZE", "WAITFOR", "SHUTDOWN", "KILL", "INSTALL",
+    # Dangerous file / network / proc / sleep functions across dialects
+    "PG_READ_FILE", "PG_READ_BINARY_FILE", "PG_LS_DIR", "PG_STAT_FILE",
+    "PG_SLEEP", "PG_TERMINATE_BACKEND", "PG_CANCEL_BACKEND",
+    "LO_IMPORT", "LO_EXPORT", "LO_GET", "LO_PUT", "LO_UNLINK",
+    "DBLINK", "DBLINK_EXEC", "DBLINK_CONNECT", "DBLINK_CONNECT_U",
+    "XP_CMDSHELL", "SP_CONFIGURE", "SP_OACREATE", "SP_EXECUTESQL",
+    "OPENROWSET", "OPENDATASOURCE", "OPENQUERY",
+    "LOAD_FILE", "SYS_EXEC", "BENCHMARK", "SLEEP",
+    "UTL_HTTP", "UTL_FILE", "UTL_TCP", "UTL_SMTP", "DBMS_PIPE", "DBMS_SCHEDULER",
+    "READ_CSV", "READ_PARQUET", "READ_JSON", "HTTPURITYPE",
+    "EXTERNAL_ACCESS", "SYSTEM",
+})
+
+_ALLOWED_SHOW_FIRST = frozenset({"TABLES", "SCHEMAS", "DATABASES", "COLUMNS", "VIEWS", "WAREHOUSES"})
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_BQ_PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{4,62}$")
+
+
+class SQLValidationError(ValueError):
+    """Raised when SQL fails read-only validation."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+class SQLAdapterError(RuntimeError):
+    """Raised on SQL adapter runtime, timeout, or boundary violations."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class SQLQueryResult:
+    dialect: str
+    columns: Tuple[str, ...]
+    rows: Tuple[Tuple[Any, ...], ...]
+    truncated: bool = False
+    row_count: int = 0
+    bytes_scanned: Optional[int] = None
+    elapsed_ms: float = 0.0
+    masked_with_zeroleak: bool = False
+
+
+def _tokenize_readonly_sql(sql: str, dialect: str) -> Tuple[List[str], bool]:
+    """
+    Single-pass lexical scanner returning `(uppercase_tokens_outside_literals, had_trailing_only_semicolon)`.
+    Raises `SQLValidationError` on comments, control chars, unterminated literals, or multi-statement `;`.
+    """
+    if type(sql) is not str:
+        raise SQLValidationError("SQL_INVALID", "SQL query must be a string")
+    if not sql or len(sql) > 256_000:
+        raise SQLValidationError("SQL_INVALID", "SQL query is empty or exceeds 256 KB limit")
+    for ch in sql:
+        oc = ord(ch)
+        if oc == 0 or (oc < 32 and ch not in ("\t", "\r", "\n")) or oc == 127:
+            raise SQLValidationError("SQL_CONTROL_CHAR", "SQL query contains forbidden NUL or control character")
+
+    d = dialect.lower()
+    allow_hash_comment = d in ("mysql", "bigquery")
+    allow_backslash_sq = d in ("mysql", "bigquery", "snowflake", "databricks")
+    allow_dollar = d in ("postgres", "redshift", "snowflake", "duckdb", "generic")
+    allow_nested_comments = d in ("postgres", "redshift", "snowflake", "duckdb")
+    n = len(sql)
+    i = 0
+    tokens: List[str] = []
+    seen_semicolon = False
+    tokens_after_semicolon = False
+
+    def _emit_token(tok: str) -> None:
+        nonlocal tokens_after_semicolon
+        if seen_semicolon:
+            tokens_after_semicolon = True
+        tokens.append(tok)
+
+    while i < n:
+        ch = sql[i]
+        # Whitespace
+        if ch.isspace():
+            i += 1
+            continue
+        # Line comment: --
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            continue
+        # MySQL / BigQuery # line comment
+        if allow_hash_comment and ch == "#":
+            i += 1
+            while i < n and sql[i] != "\n":
+                i += 1
+            continue
+        # Block comment: /* ... */ (forbid /*! executable and /*+ optimizer hints; handle nesting)
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            if i + 2 < n and sql[i + 2] in ("!", "+"):
+                raise SQLValidationError("SQL_FORBIDDEN_COMMENT", "Conditional/hint block comments (/*!, /*+) are forbidden")
+            i += 2
+            depth = 1
+            while i + 1 < n and depth > 0:
+                if sql[i] == "/" and sql[i + 1] == "*":
+                    if i + 2 < n and sql[i + 2] in ("!", "+"):
+                        raise SQLValidationError("SQL_FORBIDDEN_COMMENT", "Nested conditional/hint block comments are forbidden")
+                    if allow_nested_comments:
+                        depth += 1
+                        i += 2
+                        continue
+                if sql[i] == "*" and sql[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                    continue
+                i += 1
+            if depth != 0:
+                raise SQLValidationError("SQL_UNTERMINATED_COMMENT", "Unterminated /* block comment")
+            continue
+        # Semicolon
+        if ch == ";":
+            if seen_semicolon:
+                raise SQLValidationError("SQL_MULTI_STATEMENT", "Multiple semicolons / statements are forbidden")
+            seen_semicolon = True
+            i += 1
+            continue
+        # Single-quoted string literal
+        if ch == "'":
+            i += 1
+            closed = False
+            while i < n:
+                c = sql[i]
+                if allow_backslash_sq and c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated single-quoted string literal")
+            _emit_token("__STR__")
+            continue
+        # Dollar-quoted string literal $tag$...$tag$
+        if allow_dollar and ch == "$":
+            m = re.match(r"^\$([A-Za-z_][A-Za-z0-9_]*)?\$", sql[i:])
+            if m:
+                delim = m.group(0)
+                end_idx = sql.find(delim, i + len(delim))
+                if end_idx == -1:
+                    raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated dollar-quoted literal")
+                i = end_idx + len(delim)
+                _emit_token("__STR__")
+                continue
+            # Snowflake SYSTEM$... identifier check
+            i += 1
+            _emit_token("$")
+            continue
+        # Double-quoted identifier
+        if ch == '"':
+            start = i + 1
+            i += 1
+            closed = False
+            buf: List[str] = []
+            while i < n:
+                c = sql[i]
+                if c == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        buf.append('"')
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                buf.append(c)
+                i += 1
+            if not closed:
+                raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated double-quoted identifier")
+            ident = "".join(buf)
+            _emit_token(ident.upper() if ident.upper().startswith(("PG_", "LO_", "XP_", "SP_", "SYSTEM$", "DBLINK", "UTL_", "DBMS_")) else "__IDENT__")
+            continue
+        # Backtick identifier (BigQuery / MySQL / Databricks)
+        if ch == "`":
+            i += 1
+            closed = False
+            buf = []
+            while i < n:
+                c = sql[i]
+                if c == "`":
+                    if i + 1 < n and sql[i + 1] == "`":
+                        buf.append("`")
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                buf.append(c)
+                i += 1
+            if not closed:
+                raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated backtick identifier")
+            _emit_token("__IDENT__")
+            continue
+        # Bracket identifier [col] (MSSQL)
+        if ch == "[" and d in ("mssql", "generic"):
+            i += 1
+            closed = False
+            buf = []
+            while i < n:
+                c = sql[i]
+                if c == "]":
+                    if i + 1 < n and sql[i + 1] == "]":
+                        buf.append("]")
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                buf.append(c)
+                i += 1
+            if not closed:
+                raise SQLValidationError("SQL_UNTERMINATED_LITERAL", "Unterminated bracket identifier")
+            _emit_token("__IDENT__")
+            continue
+        # Identifier / Keyword (include $ for SYSTEM$... Snowflake functions)
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (sql[i].isalnum() or sql[i] in ("_", "$")):
+                i += 1
+            tok = sql[start:i].upper()
+            _emit_token(tok)
+            continue
+        # Numeric literal
+        if ch.isdigit():
+            while i < n and (sql[i].isalnum() or sql[i] == "."):
+                i += 1
+            _emit_token("__NUM__")
+            continue
+        # Punctuation / operators
+        _emit_token(ch)
+        i += 1
+
+    if tokens_after_semicolon:
+        raise SQLValidationError("SQL_MULTI_STATEMENT", "Statements after ';' are forbidden")
+    return tokens, seen_semicolon
+
+
+def validate_readonly_sql(
+    sql: str,
+    dialect: str = "generic",
+    *,
+    allow_show: bool = False,
+) -> str:
+    """
+    Validates that `sql` is a single read-only query (`SELECT`, `WITH`, `EXPLAIN SELECT|WITH`,
+    or optional `SHOW`). Returns the stripped query on success, or raises `SQLValidationError`.
+    """
+    d = (dialect or "generic").lower()
+    if d not in SUPPORTED_SQL_DIALECTS:
+        raise SQLValidationError("SQL_UNSUPPORTED_DIALECT", f"Unsupported SQL dialect: {dialect!r}")
+    tokens, _had_semi = _tokenize_readonly_sql(sql, d)
+    if not tokens:
+        raise SQLValidationError("SQL_EMPTY", "SQL query contains no executable tokens")
+
+    first = tokens[0]
+    if first in ("SELECT", "WITH"):
+        pass
+    elif first == "EXPLAIN":
+        if len(tokens) < 2 or tokens[1] not in ("SELECT", "WITH"):
+            raise SQLValidationError("SQL_NON_READONLY", "EXPLAIN is permitted only for SELECT or WITH statements")
+        if len(tokens) >= 2 and tokens[1] == "ANALYZE":
+            raise SQLValidationError("SQL_NON_READONLY", "EXPLAIN ANALYZE is forbidden")
+    elif first == "SHOW" and allow_show:
+        if len(tokens) < 2 or tokens[1] not in _ALLOWED_SHOW_FIRST:
+            raise SQLValidationError("SQL_NON_READONLY", f"SHOW target {tokens[1] if len(tokens) > 1 else ''!r} is not allowlisted")
+    else:
+        raise SQLValidationError("SQL_NON_READONLY", f"Statement starting with {first!r} is forbidden (read-only SELECT/WITH only)")
+
+    # Scan EVERY token for forbidden DDL/DML/DCL/file/proc/SYSTEM$ calls
+    for tok in tokens:
+        if tok in _FORBIDDEN_SQL_KEYWORDS:
+            raise SQLValidationError("SQL_FORBIDDEN_KEYWORD", f"Forbidden SQL keyword/function: {tok}")
+        if tok.startswith("SYSTEM$"):
+            raise SQLValidationError("SQL_FORBIDDEN_KEYWORD", f"Forbidden Snowflake SYSTEM$ function: {tok}")
+        if d == "mssql" and tok.startswith(("XP_", "SP_")):
+            raise SQLValidationError("SQL_FORBIDDEN_KEYWORD", f"Forbidden MSSQL extended/system procedure: {tok}")
+
+    return sql.strip()
+
+
+def _mask_cell_recursive(val: Any, masker: Any, trace_id: str) -> Any:
+    if isinstance(val, str):
+        return masker.mask(val, trace_id).redacted_transport
+    if isinstance(val, (bytes, bytearray)):
+        return f"<bytes:{len(val)}>"
+    if isinstance(val, list):
+        return [_mask_cell_recursive(x, masker, trace_id) for x in val]
+    if isinstance(val, tuple):
+        return tuple(_mask_cell_recursive(x, masker, trace_id) for x in val)
+    if isinstance(val, dict):
+        return {
+            (masker.mask(k, trace_id).redacted_transport if isinstance(k, str) else k): _mask_cell_recursive(v, masker, trace_id)
+            for k, v in val.items()
+        }
+    return val
+
+
+def _mask_rows_if_enabled(
+    columns: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    masker: Optional[Any],
+    trace_id: str,
+    max_bytes: int,
+) -> Tuple[Tuple[Tuple[Any, ...], ...], bool]:
+    out_rows: List[Tuple[Any, ...]] = []
+    total_bytes = sum(len(str(c).encode("utf-8", errors="replace")) for c in columns)
+    for row in rows:
+        cells: List[Any] = []
+        for val in row:
+            if masker is not None:
+                val_out = _mask_cell_recursive(val, masker, trace_id)
+            elif isinstance(val, (bytes, bytearray)):
+                val_out = f"<bytes:{len(val)}>"
+            else:
+                val_out = val
+            total_bytes += len(str(val_out).encode("utf-8", errors="replace"))
+            if total_bytes > max_bytes:
+                return tuple(out_rows), True
+            cells.append(val_out)
+        out_rows.append(tuple(cells))
+    return tuple(out_rows), False
+
+
+class SQLReadOnlyAdapter(Protocol):
+    dialect: str
+
+    def execute(self, sql: str, params: Optional[Sequence[Any]] = None) -> SQLQueryResult:
+        ...
+
+
+class SQLiteReadOnlyAdapter:
+    """Hardened read-only SQLite adapter (`?mode=ro`, `query_only=ON`, timeout, symlink reject, ZeroLeak)."""
+
+    dialect = "sqlite"
+
+    def __init__(
+        self,
+        db_path: str,
+        *,
+        allowed_root: Optional[str] = None,
+        max_rows: int = 1000,
+        max_bytes: int = 2 * 1024 * 1024,
+        timeout_s: float = 5.0,
+        masker: Optional[Any] = None,
+        trace_id: str = "sql-sqlite",
+    ):
+        if type(db_path) is not str or not db_path:
+            raise SQLAdapterError("SQL_PATH_DENIED", "db_path must be a non-empty string")
+        if ".." in Path(db_path).parts:
+            raise SQLAdapterError("SQL_PATH_DENIED", "db_path must not contain '..' traversal")
+        if os.path.islink(db_path):
+            raise SQLAdapterError("SQL_PATH_DENIED", "Refusing symlinked SQLite database path")
+        resolved = os.path.realpath(db_path)
+        if allowed_root is not None:
+            root_real = os.path.realpath(allowed_root)
+            if not (resolved == root_real or resolved.startswith(root_real + os.sep)):
+                raise SQLAdapterError("SQL_PATH_DENIED", "db_path escapes allowed_root")
+        self.db_path = resolved
+        self.max_rows = int(max_rows)
+        self.max_bytes = int(max_bytes)
+        self.timeout_s = float(timeout_s)
+        self.masker = masker
+        self.trace_id = trace_id
+
+    def execute(self, sql: str, params: Optional[Sequence[Any]] = None) -> SQLQueryResult:
+        clean_sql = validate_readonly_sql(sql, dialect="sqlite")
+        t0 = time.perf_counter()
+        uri = f"file:{quote(self.db_path, safe='/')}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=self.timeout_s)
+        try:
+            conn.execute("PRAGMA query_only=ON;")
+            deadline = time.monotonic() + self.timeout_s
+            timed_out = False
+
+            def _progress() -> int:
+                nonlocal timed_out
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    return 1
+                return 0
+
+            conn.set_progress_handler(_progress, 10_000)
+            cur = conn.execute(clean_sql, tuple(params or ()))
+            cols = tuple(d[0] for d in (cur.description or ()))
+            raw_rows = cur.fetchmany(self.max_rows + 1)
+            if timed_out:
+                raise SQLAdapterError("SQL_TIMEOUT", f"SQLite query exceeded {self.timeout_s}s timeout")
+            truncated = len(raw_rows) > self.max_rows
+            if truncated:
+                raw_rows = raw_rows[: self.max_rows]
+            masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            return SQLQueryResult(
+                dialect=self.dialect,
+                columns=cols,
+                rows=masked_rows,
+                truncated=truncated or byte_trunc,
+                row_count=len(masked_rows),
+                elapsed_ms=elapsed,
+                masked_with_zeroleak=self.masker is not None,
+            )
+        except sqlite3.OperationalError as exc:
+            if "interrupted" in str(exc).lower():
+                raise SQLAdapterError("SQL_TIMEOUT", f"SQLite query exceeded {self.timeout_s}s timeout") from exc
+            raise SQLAdapterError("SQL_EXEC_ERROR", "SQLite read-only execution error") from exc
+        finally:
+            conn.close()
+
+
+_PEP249_READONLY_PREAMBLE: Dict[str, Tuple[str, ...]] = {
+    "postgres": ("SET TRANSACTION READ ONLY", "SET LOCAL statement_timeout = {timeout_ms}"),
+    "redshift": ("SET TRANSACTION READ ONLY", "SET statement_timeout TO {timeout_ms}"),
+    "mysql": ("SET TRANSACTION READ ONLY", "SET SESSION max_execution_time = {timeout_ms}"),
+    "mssql": ("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED", "SET LOCK_TIMEOUT {timeout_ms}"),
+    "oracle": ("SET TRANSACTION READ ONLY",),
+    "snowflake": ("ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {timeout_s}",),
+    "databricks": (),
+    "duckdb": (),
+    "generic": (),
+}
+
+
+class PEP249ReadOnlyAdapter:
+    """
+    Dependency-free PEP-249 DB-API 2.0 read-only adapter supporting:
+    postgres, redshift, snowflake, databricks, mssql, oracle, mysql, duckdb.
+    Always rolls back in `finally` to guarantee zero side effects.
+    """
+
+    def __init__(
+        self,
+        conn_factory: Callable[[], Any],
+        dialect: str = "postgres",
+        *,
+        max_rows: int = 1000,
+        max_bytes: int = 2 * 1024 * 1024,
+        timeout_s: float = 5.0,
+        allow_show: bool = False,
+        apply_preamble: bool = True,
+        close_conn: bool = True,
+        masker: Optional[Any] = None,
+        trace_id: str = "sql-pep249",
+    ):
+        d = dialect.lower()
+        if d not in SUPPORTED_SQL_DIALECTS:
+            raise ValueError(f"Unsupported dialect: {dialect!r}")
+        self.conn_factory = conn_factory
+        self.dialect = d
+        self.max_rows = int(max_rows)
+        self.max_bytes = int(max_bytes)
+        self.timeout_s = float(timeout_s)
+        self.allow_show = allow_show
+        self.apply_preamble = apply_preamble
+        self.close_conn = bool(close_conn)
+        self.masker = masker
+        self.trace_id = trace_id
+
+    def execute(self, sql: str, params: Optional[Sequence[Any]] = None) -> SQLQueryResult:
+        clean_sql = validate_readonly_sql(sql, dialect=self.dialect, allow_show=self.allow_show)
+        t0 = time.perf_counter()
+        conn = self.conn_factory()
+        cur = None
+        try:
+            cur = conn.cursor()
+            if self.apply_preamble:
+                t_ms = max(1, int(self.timeout_s * 1000))
+                t_sec = max(1, int(self.timeout_s))
+                for stmt in _PEP249_READONLY_PREAMBLE.get(self.dialect, ()):
+                    cur.execute(stmt.format(timeout_ms=t_ms, timeout_s=t_sec))
+            if params:
+                cur.execute(clean_sql, tuple(params))
+            else:
+                cur.execute(clean_sql)
+            cols = tuple(d[0] for d in (cur.description or ()))
+            raw_rows = cur.fetchmany(self.max_rows + 1)
+            truncated = len(raw_rows) > self.max_rows
+            if truncated:
+                raw_rows = raw_rows[: self.max_rows]
+            masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            return SQLQueryResult(
+                dialect=self.dialect,
+                columns=cols,
+                rows=masked_rows,
+                truncated=truncated or byte_trunc,
+                row_count=len(masked_rows),
+                elapsed_ms=elapsed,
+                masked_with_zeroleak=self.masker is not None,
+            )
+        finally:
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if self.close_conn and hasattr(conn, "close"):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+class SnowflakeSQLAPIAdapter:
+    """
+    Pure-stdlib Snowflake SQL REST API v2 adapter (`POST /api/v2/statements`)
+    routed exclusively through Gate G2 `PinnedEgressHTTPAdapter`.
+    """
+
+    dialect = "snowflake"
+
+    def __init__(
+        self,
+        *,
+        account_host: str,
+        egress_adapter: Any,
+        auth_headers_fn: Callable[[], Dict[str, str]],
+        warehouse: Optional[str] = None,
+        database: Optional[str] = None,
+        schema: Optional[str] = None,
+        role: Optional[str] = None,
+        max_rows: int = 1000,
+        max_bytes: int = 2 * 1024 * 1024,
+        timeout_s: int = 30,
+        allow_show: bool = False,
+        masker: Optional[Any] = None,
+        trace_id: str = "sql-snowflake",
+    ):
+        if not account_host or not _SAFE_IDENT_RE.fullmatch(account_host):
+            raise ValueError(f"Invalid Snowflake account_host: {account_host!r}")
+        self.url = f"https://{account_host}/api/v2/statements"
+        self.egress_adapter = egress_adapter
+        self.auth_headers_fn = auth_headers_fn
+        self.warehouse = warehouse
+        self.database = database
+        self.schema = schema
+        self.role = role
+        self.max_rows = int(max_rows)
+        self.max_bytes = int(max_bytes)
+        self.timeout_s = int(timeout_s)
+        self.allow_show = allow_show
+        self.masker = masker
+        self.trace_id = trace_id
+
+    def execute(self, sql: str, params: Optional[Sequence[Any]] = None) -> SQLQueryResult:
+        clean_sql = validate_readonly_sql(sql, dialect="snowflake", allow_show=self.allow_show)
+        t0 = time.perf_counter()
+        payload: Dict[str, Any] = {
+            "statement": clean_sql,
+            "timeout": self.timeout_s,
+            "parameters": {"ROWS_PER_RESULTSET": self.max_rows},
+        }
+        if self.warehouse:
+            payload["warehouse"] = self.warehouse
+        if self.database:
+            payload["database"] = self.database
+        if self.schema:
+            payload["schema"] = self.schema
+        if self.role:
+            payload["role"] = self.role
+        if params:
+            payload["bindings"] = {
+                str(idx + 1): {"type": "TEXT", "value": str(val)}
+                for idx, val in enumerate(params)
+            }
+        headers = dict(self.auth_headers_fn())
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json"
+        resp = self.egress_adapter.request(
+            "POST",
+            self.url,
+            headers=headers,
+            body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        )
+        if resp.status == 202:
+            raise SQLAdapterError("SQL_QUERY_INCOMPLETE", "Snowflake query still executing asynchronously (HTTP 202)")
+        if resp.status < 200 or resp.status >= 300:
+            raise SQLAdapterError("SQL_UPSTREAM_ERROR", f"Snowflake SQL API returned HTTP {resp.status}")
+        data = json.loads(resp.body.decode("utf-8"))
+        if data.get("code") not in (None, "090001") and data.get("statementStatusUrl") and "data" not in data:
+            raise SQLAdapterError("SQL_QUERY_INCOMPLETE", "Snowflake query did not return terminal inline data")
+        row_type = data.get("resultSetMetaData", {}).get("rowType", [])
+        cols = tuple(str(c.get("name", "")) for c in row_type)
+        raw_rows = list(data.get("data", []))
+        truncated = len(raw_rows) > self.max_rows
+        if truncated:
+            raw_rows = raw_rows[: self.max_rows]
+        masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        return SQLQueryResult(
+            dialect=self.dialect,
+            columns=cols,
+            rows=masked_rows,
+            truncated=truncated or byte_trunc,
+            row_count=len(masked_rows),
+            elapsed_ms=elapsed,
+            masked_with_zeroleak=self.masker is not None,
+        )
+
+
+class BigQueryRESTAdapter:
+    """
+    Pure-stdlib Google BigQuery REST API adapter (`POST /bigquery/v2/projects/{project}/queries`)
+    routed exclusively through Gate G2 `PinnedEgressHTTPAdapter`.
+    Always forces `useLegacySql: false` and `maximumBytesBilled`.
+    """
+
+    dialect = "bigquery"
+
+    def __init__(
+        self,
+        *,
+        project_id: str,
+        egress_adapter: Any,
+        auth_headers_fn: Callable[[], Dict[str, str]],
+        api_host: str = "bigquery.googleapis.com",
+        maximum_bytes_billed: int = 100 * 1024 * 1024,
+        max_rows: int = 1000,
+        max_bytes: int = 2 * 1024 * 1024,
+        timeout_ms: int = 10_000,
+        allow_show: bool = False,
+        masker: Optional[Any] = None,
+        trace_id: str = "sql-bigquery",
+    ):
+        if not _BQ_PROJECT_RE.fullmatch(project_id):
+            raise ValueError(f"Invalid BigQuery project_id: {project_id!r}")
+        if not _SAFE_IDENT_RE.fullmatch(api_host):
+            raise ValueError(f"Invalid BigQuery api_host: {api_host!r}")
+        if type(maximum_bytes_billed) is not int or maximum_bytes_billed <= 0:
+            raise ValueError("maximum_bytes_billed must be a positive int")
+        self.project_id = project_id
+        self.url = f"https://{api_host}/bigquery/v2/projects/{project_id}/queries"
+        self.egress_adapter = egress_adapter
+        self.auth_headers_fn = auth_headers_fn
+        self.maximum_bytes_billed = maximum_bytes_billed
+        self.max_rows = int(max_rows)
+        self.max_bytes = int(max_bytes)
+        self.timeout_ms = int(timeout_ms)
+        self.allow_show = allow_show
+        self.masker = masker
+        self.trace_id = trace_id
+
+    def execute(self, sql: str, params: Optional[Sequence[Any]] = None) -> SQLQueryResult:
+        clean_sql = validate_readonly_sql(sql, dialect="bigquery", allow_show=self.allow_show)
+        t0 = time.perf_counter()
+        payload: Dict[str, Any] = {
+            "query": clean_sql,
+            "useLegacySql": False,
+            "maxResults": self.max_rows,
+            "timeoutMs": self.timeout_ms,
+            "maximumBytesBilled": str(self.maximum_bytes_billed),
+        }
+        if params:
+            payload["parameterMode"] = "POSITIONAL"
+            payload["queryParameters"] = [
+                {"parameterType": {"type": "STRING"}, "parameterValue": {"value": str(v)}}
+                for v in params
+            ]
+        headers = dict(self.auth_headers_fn())
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json"
+        resp = self.egress_adapter.request(
+            "POST",
+            self.url,
+            headers=headers,
+            body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        )
+        if resp.status < 200 or resp.status >= 300:
+            raise SQLAdapterError("SQL_UPSTREAM_ERROR", f"BigQuery API returned HTTP {resp.status}")
+        data = json.loads(resp.body.decode("utf-8"))
+        if data.get("jobComplete") is False:
+            raise SQLAdapterError("SQL_QUERY_INCOMPLETE", "BigQuery job did not complete within timeout")
+        fields = data.get("schema", {}).get("fields", [])
+        cols = tuple(str(f.get("name", "")) for f in fields)
+        raw_rows = [[cell.get("v") for cell in r.get("f", [])] for r in data.get("rows", [])]
+        truncated = len(raw_rows) > self.max_rows or bool(data.get("pageToken"))
+        if len(raw_rows) > self.max_rows:
+            raw_rows = raw_rows[: self.max_rows]
+        bytes_scanned_raw = data.get("totalBytesProcessed")
+        bytes_scanned = int(bytes_scanned_raw) if isinstance(bytes_scanned_raw, (int, str)) and str(bytes_scanned_raw).isdigit() else None
+        masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        return SQLQueryResult(
+            dialect=self.dialect,
+            columns=cols,
+            rows=masked_rows,
+            truncated=truncated or byte_trunc,
+            row_count=len(masked_rows),
+            bytes_scanned=bytes_scanned,
+            elapsed_ms=elapsed,
+            masked_with_zeroleak=self.masker is not None,
+        )
+
+
+class DatabricksSQLAPIAdapter:
+    """
+    Pure-stdlib Databricks SQL Statement Execution API adapter (`POST /api/2.0/sql/statements`)
+    routed exclusively through Gate G2 `PinnedEgressHTTPAdapter`.
+    """
+
+    dialect = "databricks"
+
+    def __init__(
+        self,
+        *,
+        workspace_host: str,
+        warehouse_id: str,
+        egress_adapter: Any,
+        auth_headers_fn: Callable[[], Dict[str, str]],
+        catalog: Optional[str] = None,
+        schema: Optional[str] = None,
+        max_rows: int = 1000,
+        max_bytes: int = 2 * 1024 * 1024,
+        wait_timeout_s: int = 30,
+        allow_show: bool = False,
+        masker: Optional[Any] = None,
+        trace_id: str = "sql-databricks",
+    ):
+        if not workspace_host or not _SAFE_IDENT_RE.fullmatch(workspace_host):
+            raise ValueError(f"Invalid Databricks workspace_host: {workspace_host!r}")
+        if not warehouse_id or not _SAFE_IDENT_RE.fullmatch(warehouse_id):
+            raise ValueError(f"Invalid Databricks warehouse_id: {warehouse_id!r}")
+        self.url = f"https://{workspace_host}/api/2.0/sql/statements"
+        self.warehouse_id = warehouse_id
+        self.egress_adapter = egress_adapter
+        self.auth_headers_fn = auth_headers_fn
+        self.catalog = catalog
+        self.schema = schema
+        self.max_rows = int(max_rows)
+        self.max_bytes = int(max_bytes)
+        self.wait_timeout_s = max(5, min(50, int(wait_timeout_s)))
+        self.allow_show = allow_show
+        self.masker = masker
+        self.trace_id = trace_id
+
+    def execute(self, sql: str, params: Optional[Sequence[Any]] = None) -> SQLQueryResult:
+        clean_sql = validate_readonly_sql(sql, dialect="databricks", allow_show=self.allow_show)
+        t0 = time.perf_counter()
+        payload: Dict[str, Any] = {
+            "warehouse_id": self.warehouse_id,
+            "statement": clean_sql,
+            "row_limit": self.max_rows,
+            "wait_timeout": f"{self.wait_timeout_s}s",
+            "disposition": "INLINE",
+            "format": "JSON_ARRAY",
+        }
+        if self.catalog:
+            payload["catalog"] = self.catalog
+        if self.schema:
+            payload["schema"] = self.schema
+        if params:
+            payload["parameters"] = [
+                {"name": f"p{idx}", "value": str(v), "type": "STRING"}
+                for idx, v in enumerate(params)
+            ]
+        headers = dict(self.auth_headers_fn())
+        headers["Content-Type"] = "application/json"
+        headers["Accept"] = "application/json"
+        resp = self.egress_adapter.request(
+            "POST",
+            self.url,
+            headers=headers,
+            body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        )
+        if resp.status < 200 or resp.status >= 300:
+            raise SQLAdapterError("SQL_UPSTREAM_ERROR", f"Databricks SQL API returned HTTP {resp.status}")
+        data = json.loads(resp.body.decode("utf-8"))
+        st_state = (data.get("status") or {}).get("state")
+        if st_state is not None and st_state != "SUCCEEDED":
+            raise SQLAdapterError("SQL_QUERY_INCOMPLETE", f"Databricks statement state is {st_state!r}, not SUCCEEDED")
+        manifest = data.get("manifest", {})
+        schema_cols = manifest.get("schema", {}).get("columns", [])
+        cols = tuple(str(c.get("name", "")) for c in schema_cols)
+        raw_rows = list(data.get("result", {}).get("data_array", []))
+        truncated = bool(manifest.get("truncated", False)) or len(raw_rows) > self.max_rows
+        if len(raw_rows) > self.max_rows:
+            raw_rows = raw_rows[: self.max_rows]
+        masked_rows, byte_trunc = _mask_rows_if_enabled(cols, raw_rows, self.masker, self.trace_id, self.max_bytes)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        return SQLQueryResult(
+            dialect=self.dialect,
+            columns=cols,
+            rows=masked_rows,
+            truncated=truncated or byte_trunc,
+            row_count=len(masked_rows),
+            elapsed_ms=elapsed,
+            masked_with_zeroleak=self.masker is not None,
+        )
+
+
+class EnterpriseSQLConnector:
+    """
+    Unified read-only multi-dialect SQL connector registering schema-pinned
+    `sql.<dialect>.query@1.0.0` in `ToolRegistry` and enforcing `AuthoritativeEnforcer`
+    (when supplied) + `validate_readonly_sql` + `ZeroLeak`.
+    """
+
+    def __init__(
+        self,
+        adapter: SQLReadOnlyAdapter,
+        *,
+        registry: Optional[Any] = None,
+        enforcer: Optional[Any] = None,
+        access_mode_name: str = "VERIFIED_READ",
+        required_scopes: Tuple[str, ...] = (),
+        version: str = "1.0.0",
+        allow_show: bool = False,
+    ):
+        self.adapter = adapter
+        self.dialect = adapter.dialect
+        self.tool_name = f"sql.{self.dialect}.query"
+        self.version = version
+        self.registry = registry
+        self.enforcer = enforcer
+        self.allow_show = allow_show
+        if registry is not None:
+            try:
+                from zeromcp_registry import AccessMode, ToolManifestEntry
+            except ImportError:
+                from .zeromcp_registry import AccessMode, ToolManifestEntry
+            mode = AccessMode.coerce(access_mode_name)
+            entry = ToolManifestEntry(
+                name=self.tool_name,
+                version=version,
+                description=f"Read-only parameterized SQL query connector for dialect '{self.dialect}'",
+                input_schema={
+                    "type": "object",
+                    "required": ["sql"],
+                    "properties": {
+                        "sql": {"type": "string", "minLength": 1, "maxLength": 256000},
+                        "params": {"type": "array"},
+                    },
+                    "additionalProperties": False,
+                },
+                admin_access_mode=mode,
+                required_scopes=frozenset(required_scopes),
+            )
+            registry.register(entry)
+
+    def query(
+        self,
+        sql: str,
+        *,
+        params: Optional[Sequence[Any]] = None,
+        identity: Optional[Any] = None,
+        tenant_id: str = "default",
+    ) -> SQLQueryResult:
+        # 1. Always enforce read-only SQL lexer BEFORE invoking enforcer/adapter
+        clean_sql = validate_readonly_sql(sql, dialect=self.dialect, allow_show=self.allow_show)
+        # 2. Enforce AuthoritativeEnforcer when configured
+        if self.enforcer is not None:
+            if identity is None:
+                raise SQLAdapterError("AUTH_REQUIRED", "IdentityContext required when enforcer is configured")
+            from zerostack.enforcement import CanonicalOperation
+            op = CanonicalOperation(
+                entry_point="mcp",
+                tenant_id=tenant_id,
+                tool_name=self.tool_name,
+                tool_version=self.version,
+                destination=f"sql://{self.dialect}",
+                arguments={"sql": clean_sql, "params": list(params or ())},
+            )
+            dec = self.enforcer.authorize(op, identity)
+            if not dec.allowed or str(getattr(dec.decision, "value", dec.decision)) != "ALLOW_LIVE":
+                raise SQLAdapterError(dec.error_code or "ACCESS_DENIED", "SQL query denied by authoritative policy")
+        return self.adapter.execute(clean_sql, params=params)
+
+
+__all__ = [
+    "SUPPORTED_SQL_DIALECTS",
+    "SQLValidationError",
+    "SQLAdapterError",
+    "SQLQueryResult",
+    "validate_readonly_sql",
+    "SQLiteReadOnlyAdapter",
+    "PEP249ReadOnlyAdapter",
+    "SnowflakeSQLAPIAdapter",
+    "BigQueryRESTAdapter",
+    "DatabricksSQLAPIAdapter",
+    "EnterpriseSQLConnector",
+]
