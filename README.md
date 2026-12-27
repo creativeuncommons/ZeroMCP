@@ -98,6 +98,18 @@ Verify raw wire compliance in one line:
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"message":"hello world"}}}\n' | python3 zeromcp-py/zeromcp.py
 ```
 
+### 6. Standalone `v2.0.0` Controls (No Full ZeroStack Required)
+Use `ToolRegistry` (RFC 8785 schema pinning + default-deny `UNCLASSIFIED_DENY`), multi-dialect read-only `EnterpriseSQLConnector` (Snowflake, BigQuery, Databricks, Postgres, Redshift, MySQL, MSSQL, Oracle, DuckDB, SQLite), and `ReadOnlyGitConnector` independently with only `zeromcp-py`:
+
+```bash
+PYTHONPATH=zeromcp-py python3 -c '
+from enterprise_sql_connector import validate_readonly_sql
+print(validate_readonly_sql("SELECT id, region FROM orders LIMIT 10", dialect="snowflake"))
+'
+```
+
+> **Common 2-Package Pairing:** Pair **ZeroMCP + [HyperGate](https://github.com/creativeuncommons/HyperGate)** (BM25 catalog pruning + micro-dollar budgets) or **ZeroMCP + [ZeroLeak](https://github.com/creativeuncommons/ZeroLeak)** (PII-masked query results). Need the full 6-engine stack? See [ZeroStack](https://github.com/creativeuncommons/ZeroStack).
+
 ---
 
 ## 🌐 The CreativeUnCommons Agent Architecture Ecosystem
