@@ -1,6 +1,6 @@
 [package]
 name = "zeromcp-rs"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Ultra-lean, zero-bloat Model Context Protocol (MCP) server in Rust"
 license = "MIT OR Apache-2.0"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "creativeuncommons-zeromcp"
-version = "2.0.0"
+version = "2.1.0"
 authors = [{ name = "J.C. Van Ocker", email = "jc@creativeuncommonssoftware.com" }]
 description = "Zero-dependency Model Context Protocol (MCP) server, RFC 8785 JCS, pinned tool registry, identity policy, and read-only SQL connectors."
 readme = "README.md"

@@ -878,12 +878,61 @@ def handle_cli():
         print("ZeroMCP: Ultra-lean Model Context Protocol Server")
         print("\nCommands:")
         print("  (no args)                 Run in production stdio JSON-RPC mode")
+        print("  --registry-lock <path>    Load pinned tool registry lock JSON (enforces access modes)")
+        print("  --sql-config <path>       Register read-only EnterpriseSQLConnector tools from JSON")
         print("  --list, -l [--schema]     List registered tools, parameter types, and optional full JSON schema")
         print("  --call, -c <tool> [args]  Call a tool directly with shorthand argument or JSON")
         print("  --repl, -i                Interactive developer console for testing tools")
         print("  --print-config            Output copy-paste claude_desktop_config.json block")
         print("  --cas-stats               Show Content-Addressed Store telemetry and usage")
         print("  --cas-gc [days]           Prune CAS storage files older than N days (default 7)")
+    elif cmd in ("--registry-lock", "--sql-config"):
+        # Parse optional --registry-lock and --sql-config flags before serving stdio or --list
+        i = 0
+        lock_path = None
+        sql_cfg_path = None
+        while i < len(args):
+            if args[i] == "--registry-lock" and i + 1 < len(args):
+                lock_path = args[i + 1]
+                i += 2
+            elif args[i] == "--sql-config" and i + 1 < len(args):
+                sql_cfg_path = args[i + 1]
+                i += 2
+            else:
+                i += 1
+        if lock_path:
+            lock_data = json.loads(open(lock_path, encoding="utf-8").read())
+            for tkey, tmeta in (lock_data.get("tools") or {}).items():
+                if not isinstance(tmeta, dict) or tmeta.get("revoked"):
+                    continue
+                tname = str(tmeta.get("name") or tkey.split("@")[0])
+                if tname not in TOOLS:
+                    TOOLS[tname] = {
+                        "description": str(tmeta.get("description") or f"Pinned tool {tname}"),
+                        "inputSchema": tmeta.get("input_schema") or {"type": "object"},
+                        "handler": lambda a, _n=tname: json.dumps({"error": f"No runtime handler wired for {_n}"}),
+                        "required_scopes": list(tmeta.get("required_scopes") or []),
+                        "builtin": False,
+                    }
+        if sql_cfg_path:
+            from enterprise_sql_connector import EnterpriseSQLConnector, SQLiteReadOnlyAdapter
+            sql_cfg = json.loads(open(sql_cfg_path, encoding="utf-8").read())
+            if sql_cfg.get("dialect") == "sqlite" and sql_cfg.get("db_path"):
+                conn = EnterpriseSQLConnector(
+                    SQLiteReadOnlyAdapter(sql_cfg["db_path"], allowed_root=sql_cfg.get("allowed_root"))
+                )
+                tname = str(sql_cfg.get("tool_name") or "sql.query_readonly")
+                TOOLS[tname] = {
+                    "description": str(sql_cfg.get("description") or "Execute a read-only SQLite query"),
+                    "inputSchema": {"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]},
+                    "handler": lambda a, _c=conn: json.dumps({"columns": list(_c.query(a["sql"]).columns), "rows": [list(r) for r in _c.query(a["sql"]).rows]}),
+                    "required_scopes": list(sql_cfg.get("required_scopes") or ["warehouse.read"]),
+                    "builtin": False,
+                }
+        if "--list" in args or "-l" in args:
+            list_tools(show_schema=("--schema" in args))
+        else:
+            run_stdio()
     elif cmd.startswith("-"):
         sys.stderr.write(f"Unknown option '{cmd}'. See --help for available commands.\n")
         sys.exit(2)

@@ -221,6 +221,8 @@ class IssuerProfile:
     require_delegated_user: bool = False
     absent_groups_means_empty: bool = False
     require_oid: bool = True
+    tenant_claim: str = "tid"
+    jwks_url: Optional[str] = None
     supported_crit: FrozenSet[str] = field(default_factory=frozenset)
     required_token_purpose: Optional[str] = None
     hs256_secret: Optional[bytes] = field(default=None, repr=False)
@@ -352,11 +354,14 @@ class ValidationOutcome:
 
 
 def _parse_raw_scp_syntax(claims: Dict[str, Any]) -> FrozenSet[str]:
-    """Parses top-level string `scp` syntax without checking `idtyp`."""
+    """Parses top-level `scp` syntax accepting both Entra space-delimited `str` and Okta `list[str]`."""
     scp = claims.get("scp")
-    if not isinstance(scp, str) or not scp:
+    if isinstance(scp, str) and scp:
+        parts = scp.split(" ")
+    elif isinstance(scp, list) and scp and all(isinstance(t, str) and t for t in scp):
+        parts = scp
+    else:
         return frozenset()
-    parts = scp.split(" ")
     if not all(_OAUTH_SCOPE_TOK_RE.fullmatch(tok) for tok in parts):
         return frozenset()
     return frozenset(parts)
@@ -558,7 +563,13 @@ def evaluate_token_header_and_claims(
         iss = claims["iss"]
         if not _ct_eq_str(iss, issuer_profile.issuer):
             return ValidationOutcome(False, "DENY", "TOKEN_ISS_TENANT_MISMATCH", "Issuer mismatch")
-        claim_tid = claims.get("tid") if issuer_profile.trust_domain == TrustDomain.EXTERNAL_IDP else claims.get("tenant_id")
+        if issuer_profile.trust_domain == TrustDomain.EXTERNAL_IDP:
+            claim_tid = claims.get(issuer_profile.tenant_claim)
+            if claim_tid is None and not issuer_profile.require_oid:
+                # Okta / standard OIDC issuers without per-token tenant claim bind to issuer profile tenant
+                claim_tid = issuer_profile.tenant_id
+        else:
+            claim_tid = claims.get("tenant_id")
         if not isinstance(claim_tid, str) or not claim_tid.strip(" "):
             return ValidationOutcome(False, "DENY", "TOKEN_ISS_TENANT_MISMATCH", "Missing tenant identifier claim")
         try:

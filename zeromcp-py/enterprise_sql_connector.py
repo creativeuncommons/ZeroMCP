@@ -121,7 +121,7 @@ _DANGEROUS_QUOTED_EXACT = frozenset({
     "READ_JSON", "READ_JSON_AUTO", "READ_JSON_OBJECTS", "READ_TEXT", "READ_BLOB",
     "READ_NDJSON", "READ_NDJSON_AUTO", "READ_NDJSON_OBJECTS",
     "SQLITE_SCAN", "POSTGRES_SCAN", "MYSQL_SCAN",
-    "QUERY", "QUERY_TABLE", "ICEBERG_SCAN", "DELTA_SCAN",
+    "QUERY_TABLE", "ICEBERG_SCAN", "DELTA_SCAN",
     "GLOB", "SNIFF_CSV", "SQLITE_ATTACH", "POSTGRES_ATTACH", "MYSQL_ATTACH",
     "HTTP_REQUEST", "READ_FILES", "REMOTE_QUERY", "AI_QUERY", "EXTERNAL_QUERY",
     "FN_XE_FILE_TARGET_READ_FILE", "FN_GET_AUDIT_FILE", "FN_TRACE_GETTABLE",
@@ -524,7 +524,17 @@ def validate_readonly_sql(
         "WINDOW", "FETCH", "ON", "USING", "VALUES", "SET",
     })
     from_stack: List[bool] = [False]
-    for tok in tokens:
+    _call_only_safe = frozenset({"REPLACE", "GET"})
+    _ident_safe_not_stmt_start = frozenset({"QUERY", "RELEASE", "START"})
+    for idx, tok in enumerate(tokens):
+        nxt = tokens[idx + 1] if idx + 1 < len(tokens) else ""
+        # Context-aware analytics allowance:
+        # 1) REPLACE(...) and GET(...) in scalar/JSON function-call position
+        if tok in _call_only_safe and idx > 0 and nxt == "(":
+            continue
+        # 2) Column/alias identifiers QUERY, RELEASE, START when NOT function-call, statement-leading, or TCL
+        if tok in _ident_safe_not_stmt_start and idx > 0 and nxt not in ("(", "TRANSACTION", "SAVEPOINT"):
+            continue
         if tok in _FORBIDDEN_SQL_KEYWORDS:
             raise SQLValidationError("SQL_FORBIDDEN_KEYWORD", f"Forbidden SQL keyword/function: {tok}")
         if tok.startswith(_GLOBAL_FORBIDDEN_PREFIXES):
@@ -854,8 +864,16 @@ class SnowflakeSQLAPIAdapter:
         if self.role:
             payload["role"] = self.role
         if params:
+            def _sf_bind(val: Any) -> Dict[str, str]:
+                if isinstance(val, bool):
+                    return {"type": "BOOLEAN", "value": "true" if val else "false"}
+                if isinstance(val, int):
+                    return {"type": "FIXED", "value": str(val)}
+                if isinstance(val, float):
+                    return {"type": "REAL", "value": str(val)}
+                return {"type": "TEXT", "value": str(val)}
             payload["bindings"] = {
-                str(idx + 1): {"type": "TEXT", "value": str(val)}
+                str(idx + 1): _sf_bind(val)
                 for idx, val in enumerate(params)
             }
         headers = dict(self.auth_headers_fn())
@@ -868,7 +886,23 @@ class SnowflakeSQLAPIAdapter:
             body=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
         )
         if resp.status == 202:
-            raise SQLAdapterError("SQL_QUERY_INCOMPLETE", "Snowflake query still executing asynchronously (HTTP 202)")
+            # Bounded async polling for warehouse auto-resume / long queries
+            data_p = json.loads(resp.body.decode("utf-8")) if resp.body else {}
+            status_url = data_p.get("statementStatusUrl")
+            if status_url:
+                from urllib.parse import urljoin
+                poll_url = urljoin(self.url, str(status_url))
+                deadline_p = time.monotonic() + max(1.0, float(self.timeout_s))
+                while time.monotonic() < deadline_p:
+                    time.sleep(0.25)
+                    pr = self.egress_adapter.request("GET", poll_url, headers=headers)
+                    if pr.status == 200:
+                        resp = pr
+                        break
+                    if pr.status != 202:
+                        raise SQLAdapterError("SQL_UPSTREAM_ERROR", f"Snowflake poll returned HTTP {pr.status}")
+            if resp.status == 202:
+                raise SQLAdapterError("SQL_QUERY_INCOMPLETE", "Snowflake query still executing asynchronously (HTTP 202)")
         if resp.status < 200 or resp.status >= 300:
             raise SQLAdapterError("SQL_UPSTREAM_ERROR", f"Snowflake SQL API returned HTTP {resp.status}")
         data = json.loads(resp.body.decode("utf-8"))
