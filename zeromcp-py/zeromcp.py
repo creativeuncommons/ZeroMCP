@@ -521,7 +521,7 @@ def handle_single_request(msg: Any) -> Optional[Dict[str, Any]]:
                 STATE["client_scopes"] = [str(s) for s in params["_meta"]["scopes"]]
 
             STATE["phase"] = "NEGOTIATED"
-            return make_resp(req_id, result={"protocolVersion": "2024-11-05", "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "zeromcp-py", "version": "1.0.0-rc1"}})
+            return make_resp(req_id, result={"protocolVersion": "2024-11-05", "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "zeromcp-py", "version": "2.1.0"}})
         if method == "ping": return make_resp(req_id, result={})
         if STATE["phase"] != "INITIALIZED" and method.startswith("tools/"):
             return make_resp(req_id, error={"code": INVALID_REQ, "message": "Server uninitialized: initialize handshake required"})

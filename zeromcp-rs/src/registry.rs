@@ -858,10 +858,22 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    fn load_vectors_path() -> PathBuf {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let candidates = [
+            manifest_dir.join("../../../tests/conformance_vectors/v2_core_vectors.json"),
+            manifest_dir.join("../../EcosystemConvergenceSuite/tests/conformance_vectors/v2_core_vectors.json"),
+            manifest_dir.join("tests/v2_core_vectors.json"),
+        ];
+        candidates
+            .into_iter()
+            .find(|p| p.exists())
+            .expect("v2_core_vectors.json not found")
+    }
+
     #[test]
     fn test_snowflake_registry_pin_matches_shared_vector() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../EcosystemConvergenceSuite/tests/conformance_vectors/v2_core_vectors.json");
+        let path = load_vectors_path();
         let raw = fs::read_to_string(path).expect("read v2_core_vectors.json");
         let v: Value = serde_json::from_str(&raw).unwrap();
         let pin = &v["tool_registry_and_access_mode"]["pinning_case"];
@@ -942,8 +954,7 @@ mod tests {
         assert_eq!(metadata_pin_sha256("sf.deep", "1.0.0", "d", &deep64_obj), Err("INVALID_JSON"));
         assert_eq!(jcs_dumps(&json!(9007199254740992_i64)), Err("INVALID_JSON_UNSAFE_INTEGER"));
         // Verify shared pinning_reject_cases from v2_core_vectors.json
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../EcosystemConvergenceSuite/tests/conformance_vectors/v2_core_vectors.json");
+        let path = load_vectors_path();
         let v: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         for rc in v["tool_registry_and_access_mode"]["pinning_reject_cases"].as_array().unwrap() {
             let id = rc["id"].as_str().unwrap();
